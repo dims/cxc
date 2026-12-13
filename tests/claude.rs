@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{cxc_record, cxc_socket, folder, post, wait_for, Cxc, FakeClaude, TempDir};
+use common::{cxc_record, cxc_socket, folder, post, Cxc, FakeClaude, FakeCodex, TempDir};
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -125,24 +125,19 @@ fn send_reports_a_hold_and_a_refusal() {
 }
 
 #[test]
-fn a_late_report_shows_in_the_next_result() {
+fn a_late_report_reaches_codex() {
     let home = TempDir::new();
     let frontend = FakeClaude::start(&home.0, 1, "frontend");
-    let mut cxc = start(&home);
+    let codex = FakeCodex::new(&home.0);
+    let mut cxc = Cxc::start(&folder(&home.0, "My App"), &[("HOME", &home.0), ("CXC_CODEX_BIN", &codex.program)]);
+    cxc.initialize();
     cxc.tool("claude_send", json!({"to": "frontend", "message": "one"}));
     let msg_id = frontend.line(1)["msg_id"].as_str().unwrap().to_string();
     frontend.report(&cxc_socket(&home.0, cxc.child.id()), &msg_id, "expired", "nobody approved it");
-
-    let text = wait_for("the late report", || {
-        let (text, _) = cxc.tool("claude_list", json!({}));
-        text.contains("---").then_some(text)
-    });
-    assert!(
-        text.ends_with(
-            "\n\n---\n[Notice from cxc, not typed by the user.]\n\
-             Claude Code reported \"expired\" (nobody approved it) for a message that this session sent to \"frontend\"."
-        ),
-        "{text}"
+    assert_eq!(
+        codex.turn(1),
+        "[Notice from cxc, not typed by the user.]\n\
+         Claude Code reported \"expired\" (nobody approved it) for a message that this session sent to \"frontend\"."
     );
 }
 
@@ -186,10 +181,12 @@ fn a_shared_name_needs_the_address() {
 }
 
 #[test]
-fn a_message_from_claude_shows_in_the_next_result() {
+fn only_message_lines_reach_codex() {
     let home = TempDir::new();
     let frontend = FakeClaude::start(&home.0, 1, "frontend");
-    let mut cxc = start(&home);
+    let codex = FakeCodex::new(&home.0);
+    let mut cxc = Cxc::start(&folder(&home.0, "My App"), &[("HOME", &home.0), ("CXC_CODEX_BIN", &codex.program)]);
+    cxc.initialize();
     cxc.tool("claude_list", json!({}));
     let socket = cxc_socket(&home.0, cxc.child.id());
 
@@ -199,20 +196,15 @@ fn a_message_from_claude_shows_in_the_next_result() {
     post(&socket, "not json");
     frontend.say(&socket, "frontend", "The build is green.\nShip it?");
 
-    let text = wait_for("the message from Claude", || {
-        let (text, _) = cxc.tool("claude_list", json!({}));
-        text.contains("---").then_some(text)
-    });
-    assert!(
-        text.ends_with(
-            "\n\n---\n[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user.]\n\
-             The build is green.\nShip it?\n(To answer, call claude_send with to: \"frontend\".)"
-        ),
-        "{text}"
+    assert_eq!(
+        codex.turn(1),
+        "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user.]\n\
+         The build is green.\nShip it?\n(To answer, call claude_send with to: \"frontend\".)"
     );
-    // A message is shown once.
+    // The message started a turn, so it is not repeated in a tool result.
     let (text, _) = cxc.tool("claude_list", json!({}));
     assert!(!text.contains("---"), "{text}");
+    assert_eq!(codex.runs().len(), 1);
 }
 
 #[test]

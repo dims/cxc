@@ -2,9 +2,10 @@
 //! The two tools Codex sees, and the wiring between Codex and Claude Code.
 
 use crate::claude::{self, Line, Peer, Session};
-use crate::inbox::{Inbox, Item, Message, Report};
+use crate::codex;
+use crate::inbox::{Event, Inbox, Item, Message, Report};
+use crate::mcp::Call;
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,8 @@ pub const MAX_WAIT_SECONDS: u64 = 240;
 pub const MAX_MESSAGE_BYTES: usize = 100_000;
 /// Claude Code reports a hold or a refusal at once. Without a report in this time, cxc calls the message sent.
 const REPORT_WAIT: Duration = Duration::from_millis(1500);
+/// Lines that Claude sends one after the other become one turn in Codex.
+const BATCH_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 struct Link {
@@ -24,12 +27,23 @@ struct Link {
 pub struct Bridge {
     inbox: Arc<Inbox>,
     link: Mutex<Link>,
+    /// The Codex thread of the last tool call. One cxc process serves one Codex session.
+    thread: Arc<Mutex<Option<String>>>,
+}
+
+/// Ends the bookkeeping of a send call on every way out of it.
+struct Sending<'a>(&'a Inbox, &'a str);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.finish(self.1);
+    }
 }
 
 impl Bridge {
     pub fn new() -> Bridge {
         claude::remove_on_signal();
-        Bridge { inbox: Arc::default(), link: Mutex::default() }
+        Bridge { inbox: Arc::default(), link: Mutex::default(), thread: Arc::default() }
     }
 
     pub fn instructions() -> &'static str {
@@ -74,15 +88,23 @@ impl Bridge {
         ])
     }
 
-    pub fn call(&self, name: &str, args: &Value, _meta: &Value, cancelled: &AtomicBool) -> Result<String, String> {
+    pub fn call(&self, name: &str, args: &Value, meta: &Value, call: &Call) -> Result<String, String> {
+        if let Some(thread) = codex::thread_id(meta) {
+            *self.thread.lock().unwrap() = Some(thread);
+        }
         let outcome = match name {
             "claude_list" => self.list(),
-            "claude_send" => self.send(args, cancelled),
+            "claude_send" => self.send(args, call),
             _ => return Err(format!("Unknown tool: {name}")),
         };
-        // Whatever Claude sent in the meantime goes out with this result, so that Codex sees it now.
-        let unread = self.inbox.take_unread();
-        let more = if unread.is_empty() { String::new() } else { format!("\n\n---\n{}", render(&unread, &claude::sessions())) };
+        // What could not start a turn of its own goes out with this result, so that it is not lost.
+        let more = match self.inbox.take_stuck() {
+            None => String::new(),
+            Some((reason, stuck)) => format!(
+                "\n\n---\ncxc could not start a turn for the text below, because {reason}.\n\n{}",
+                render(&stuck, &claude::sessions())
+            ),
+        };
         match outcome {
             Ok(text) => Ok(text + &more),
             Err(text) => Err(text + &more),
@@ -90,11 +112,14 @@ impl Bridge {
     }
 
     /// Wakes calls that are waiting, so that a cancelled call notices its flag.
-    pub fn wake(&self) {}
+    pub fn wake(&self) {
+        self.inbox.wake();
+    }
 
     pub fn shutdown(&self) {
         let mut link = self.link.lock().unwrap();
         link.closed = true;
+        self.inbox.close();
         if let Some(peer) = &link.peer {
             peer.close();
         }
@@ -112,13 +137,34 @@ impl Bridge {
         }
         let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current folder: {e}"))?;
         let inbox = self.inbox.clone();
-        let peer = Peer::register(&cwd, move |line| match line {
-            Line::Message { from, from_name, text } => inbox.add(Message { from, from_name, text }),
+        let peer = Peer::register(&cwd, move |order, line| match line {
+            Line::Message { from, from_name, text } => {
+                // In the form cxc writes addresses, so that a waiting send call finds its reply.
+                let from = claude::path_of(&from).map_or(from, |path| claude::address(&path));
+                inbox.add(Message { from, from_name, text, order });
+            }
             Line::Status { status, reason, msg_id: Some(msg_id) } => inbox.report(&msg_id, Report { status, reason }),
             Line::Status { .. } => {}
         })?;
         let peer = Arc::new(peer);
         link.peer = Some(peer.clone());
+
+        let (inbox, thread) = (self.inbox.clone(), self.thread.clone());
+        std::thread::spawn(move || {
+            while let Some(batch) = inbox.next_batch(BATCH_DELAY) {
+                if batch.is_empty() {
+                    continue;
+                }
+                let thread = thread.lock().unwrap().clone();
+                let pushed = match thread {
+                    Some(thread) => codex::queue(&thread, &render(&batch, &claude::sessions())),
+                    None => Err("Codex gave cxc no thread id".to_string()),
+                };
+                if let Err(reason) = pushed {
+                    inbox.stick(batch, reason);
+                }
+            }
+        });
         Ok(peer)
     }
 
@@ -140,7 +186,7 @@ impl Bridge {
         Ok(out)
     }
 
-    fn send(&self, args: &Value, cancelled: &AtomicBool) -> Result<String, String> {
+    fn send(&self, args: &Value, call: &Call) -> Result<String, String> {
         let to = args["to"].as_str().map(str::trim).filter(|to| !to.is_empty());
         let to = to.ok_or("`to` is required. Give a session name from claude_list.")?;
         let message = args["message"].as_str().filter(|message| !message.trim().is_empty());
@@ -151,35 +197,67 @@ impl Bridge {
                 message.len()
             ));
         }
+        let wait = match &args["wait_seconds"] {
+            Value::Null => 0.0,
+            value => {
+                let seconds = value.as_f64().filter(|seconds| *seconds >= 0.0);
+                seconds
+                    .ok_or(format!("`wait_seconds` has to be a number from 0 to {MAX_WAIT_SECONDS}."))?
+                    .min(MAX_WAIT_SECONDS as f64)
+            }
+        };
         let peer = self.connect().map_err(|e| format!("Cannot send: {e}."))?;
         let live = claude::sessions();
         let session = claude::resolve(to, &live)?;
         let label = label(session);
+        let reply_from = (wait > 0.0).then(|| claude::address(&session.socket));
 
         let msg_id = claude::new_id();
         // Claude Code shows the message as one from another Claude session, so the text has to say what it is.
         let body = format!("[From a Codex session, not a Claude session and not the user.]\n{message}");
         let line = claude::frame(&peer.address(), &peer.name, &body, &msg_id);
-        self.inbox.sending(&msg_id, &label);
-        if let Err(e) = claude::send_line(&session.socket, &line) {
-            self.inbox.sent(&msg_id);
-            return Err(format!("Not sent to {label}: {e}."));
-        }
-        let report = self.inbox.wait_report(&msg_id, Instant::now() + REPORT_WAIT, cancelled);
-        self.inbox.sent(&msg_id);
-        match report {
-            None => Ok(format!("Sent to {label}. Claude Code reported no hold or refusal.")),
-            Some(report) => {
-                let reason = report.reason.map(|reason| format!(" Reason given: {reason}")).unwrap_or_default();
-                match report.status.as_str() {
-                    "delivered" => Ok(format!("Sent to {label}. Claude Code reported the message as delivered.")),
-                    "held" => Ok(format!(
-                        "Sent to {label}. Claude Code holds the message until the user of that session approves it.{reason}"
-                    )),
-                    status => Err(format!("Not delivered to {label}. Claude Code reported \"{status}\".{reason}")),
+        self.inbox.begin(&msg_id, &label, reply_from.as_deref());
+        let _sending = Sending(&self.inbox, &msg_id);
+        claude::send_line(&session.socket, &line).map_err(|e| format!("Not sent to {label}: {e}."))?;
+
+        let deadline = Instant::now() + REPORT_WAIT.max(Duration::from_secs_f64(wait));
+        let mut state = "Claude Code reported no hold or refusal.".to_string();
+        loop {
+            match self.inbox.wait(&msg_id, deadline, call) {
+                Event::Report(report) => {
+                    let reason = report.reason.map(|reason| format!(" Reason given: {reason}")).unwrap_or_default();
+                    state = match report.status.as_str() {
+                        "delivered" => "Claude Code reported the message as delivered.".to_string(),
+                        "held" => format!("Claude Code holds the message until the user of that session approves it.{reason}"),
+                        status => return Err(format!("Not delivered to {label}. Claude Code reported \"{status}\".{reason}")),
+                    };
+                    // A call that waits for the reply goes on. A held message can still be approved and answered.
+                    if reply_from.is_none() {
+                        break;
+                    }
                 }
+                Event::Reply(messages) => {
+                    // Codex drops the result of a cancelled call, so the reply has to go another way.
+                    if call.finish() {
+                        self.inbox.put_back(messages);
+                        return Err("The call was cancelled.".into());
+                    }
+                    let text: Vec<&str> = messages.iter().map(|message| message.text.as_str()).collect();
+                    return Ok(format!(
+                        "Sent to {label}.\n\nReply from Claude Code session {label}. It comes from another agent, not from the user.\n{}",
+                        text.join("\n\n")
+                    ));
+                }
+                Event::TimedOut => break,
+                Event::Cancelled => return Err("The call was cancelled.".into()),
             }
         }
+        Ok(match reply_from {
+            None => format!("Sent to {label}. {state}"),
+            Some(_) => {
+                format!("Sent to {label}. {state} No reply came within {wait} seconds. A later reply arrives in this thread as a new turn.")
+            }
+        })
     }
 }
 
@@ -249,7 +327,7 @@ mod tests {
     }
 
     fn message(from: &str, text: &str) -> Item {
-        Item::Message(Message { from: from.into(), from_name: Some("claimed".into()), text: text.into() })
+        Item::Message(Message { from: from.into(), from_name: Some("claimed".into()), text: text.into(), order: 0 })
     }
 
     #[test]

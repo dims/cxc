@@ -5,10 +5,42 @@ use crate::bridge::Bridge;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// One running tool call, and whether the client cancelled it.
+#[derive(Default)]
+pub struct Call {
+    // (cancelled, finished)
+    state: Mutex<(bool, bool)>,
+}
+
+impl Call {
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.1 {
+            state.0 = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cancel_for_test(&self) {
+        self.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.lock().unwrap().0
+    }
+
+    /// Ends the call and says whether it was cancelled. A cancel request that comes later changes nothing,
+    /// so the code that asks can rely on the answer: a result is either written or it is not.
+    pub fn finish(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        state.0
+    }
+}
 
 fn write(message: Value) {
     let mut out = std::io::stdout().lock();
@@ -26,8 +58,8 @@ fn fail(id: &Value, code: i64, message: &str) {
 
 pub fn serve() -> i32 {
     let bridge = Arc::new(Bridge::new());
-    // request id -> cancel flag of a running tool call
-    let running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
+    // request id -> running tool call
+    let running: Arc<Mutex<HashMap<String, Arc<Call>>>> = Arc::default();
 
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -57,15 +89,15 @@ pub fn serve() -> i32 {
             ("ping", Some(id)) => reply(&id, json!({})),
             ("tools/list", Some(id)) => reply(&id, json!({"tools": Bridge::tools()})),
             ("tools/call", Some(id)) => {
-                let cancelled = Arc::new(AtomicBool::new(false));
-                running.lock().unwrap().insert(id.to_string(), cancelled.clone());
+                let call = Arc::new(Call::default());
+                running.lock().unwrap().insert(id.to_string(), call.clone());
                 let (bridge, running, params) = (bridge.clone(), running.clone(), params.clone());
                 // A call can wait for minutes, so it must not block the reading of a cancel request.
                 std::thread::spawn(move || {
                     let name = params["name"].as_str().unwrap_or("");
-                    let outcome = bridge.call(name, &params["arguments"], &params["_meta"], &cancelled);
+                    let outcome = bridge.call(name, &params["arguments"], &params["_meta"], &call);
                     running.lock().unwrap().remove(&id.to_string());
-                    if cancelled.load(Ordering::SeqCst) {
+                    if call.finish() {
                         return; // a cancelled request gets no response
                     }
                     let (text, is_error) = match outcome {
@@ -76,8 +108,8 @@ pub fn serve() -> i32 {
                 });
             }
             ("notifications/cancelled", _) => {
-                if let Some(flag) = running.lock().unwrap().get(&params["requestId"].to_string()) {
-                    flag.store(true, Ordering::SeqCst);
+                if let Some(call) = running.lock().unwrap().get(&params["requestId"].to_string()) {
+                    call.cancel();
                 }
                 bridge.wake();
             }

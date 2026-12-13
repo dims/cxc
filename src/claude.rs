@@ -392,8 +392,10 @@ pub struct Peer {
 
 impl Peer {
     /// Listens on a socket beside the Claude Code sockets and writes a registry file, so that
-    /// `ListAgents` shows this process and `SendMessage` reaches it. `on_line` runs for every line received.
-    pub fn register(cwd: &Path, on_line: impl Fn(Line) + Send + Sync + 'static) -> Result<Peer, String> {
+    /// `ListAgents` shows this process and `SendMessage` reaches it. `on_line` runs for every line received,
+    /// with the number of its connection. Each connection has its own thread, so lines of two connections
+    /// can reach `on_line` in either order, and the number says which connection came first.
+    pub fn register(cwd: &Path, on_line: impl Fn(u64, Line) + Send + Sync + 'static) -> Result<Peer, String> {
         remove_stale();
         let live = sessions();
         let dir = socket_dir(&live).ok_or("no Claude Code session is running on this machine")?;
@@ -446,7 +448,7 @@ impl Peer {
 
         let on_line = std::sync::Arc::new(on_line);
         std::thread::spawn(move || {
-            for conn in listener.incoming() {
+            for (number, conn) in (0u64..).zip(listener.incoming()) {
                 let Ok(conn) = conn else {
                     // For example too many open files. Wait, so that the loop does not spin.
                     std::thread::sleep(Duration::from_millis(200));
@@ -458,7 +460,7 @@ impl Peer {
                     let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
                     for line in BufReader::new(conn.take(MAX_CONNECTION_BYTES)).lines().map_while(Result::ok) {
                         if let Some(line) = parse_line(&line) {
-                            on_line(line);
+                            on_line(number, line);
                         }
                     }
                 });

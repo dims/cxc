@@ -2,6 +2,7 @@
 
 mod bridge;
 mod claude;
+mod codex;
 mod inbox;
 mod mcp;
 

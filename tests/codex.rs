@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The Codex side: turns started through a stand-in `codex` program, and waiting for a reply.
+
+mod common;
+
+use common::{cxc_socket, folder, Cxc, FakeClaude, FakeCodex, TempDir, THREAD};
+use serde_json::json;
+use std::path::PathBuf;
+use std::time::Duration;
+
+struct Setup {
+    home: TempDir,
+    frontend: FakeClaude,
+    codex: FakeCodex,
+    cxc: Cxc,
+}
+
+impl Setup {
+    fn new(codex: fn(&std::path::Path) -> FakeCodex) -> Setup {
+        let home = TempDir::new();
+        let frontend = FakeClaude::start(&home.0, 1, "frontend");
+        let codex = codex(&home.0);
+        let mut cxc = Cxc::start(&folder(&home.0, "app"), &[("HOME", &home.0), ("CXC_CODEX_BIN", &codex.program)]);
+        cxc.initialize();
+        Setup { home, frontend, codex, cxc }
+    }
+
+    /// The socket of cxc. The first call registers cxc with a tool call.
+    fn socket(&mut self) -> PathBuf {
+        self.cxc.tool("claude_list", json!({}));
+        cxc_socket(&self.home.0, self.cxc.child.id())
+    }
+}
+
+fn block(body: &str) -> String {
+    format!(
+        "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user.]\n\
+         {body}\n(To answer, call claude_send with to: \"frontend\".)"
+    )
+}
+
+#[test]
+fn a_message_from_claude_starts_a_turn() {
+    let mut t = Setup::new(FakeCodex::new);
+    let socket = t.socket();
+    t.frontend.say(&socket, "frontend", "Please review the diff.");
+    assert_eq!(t.codex.run(1), ["queue", "--thread", THREAD, "--message", &block("Please review the diff.")]);
+}
+
+#[test]
+fn messages_that_arrive_together_start_one_turn() {
+    let mut t = Setup::new(FakeCodex::new);
+    let socket = t.socket();
+    t.frontend.say(&socket, "frontend", "one");
+    t.frontend.say(&socket, "frontend", "two");
+    assert_eq!(t.codex.turn(1), format!("{}\n\n{}", block("one"), block("two")));
+    // A message that comes later starts the next turn.
+    t.frontend.say(&socket, "frontend", "three");
+    assert_eq!(t.codex.turn(2), block("three"));
+}
+
+#[test]
+fn text_from_claude_is_one_argument_and_is_not_run() {
+    let mut t = Setup::new(FakeCodex::new);
+    let socket = t.socket();
+    let body = "--thread other $(touch /tmp/cxc-should-not-exist) `id` ; rm -rf \"$HOME\" 'x'";
+    t.frontend.say(&socket, "frontend", body);
+    assert_eq!(t.codex.turn(1), block(body));
+    assert!(!std::path::Path::new("/tmp/cxc-should-not-exist").exists());
+}
+
+#[test]
+fn a_failed_push_shows_the_message_in_the_next_result() {
+    let mut t = Setup::new(FakeCodex::failing);
+    let socket = t.socket();
+    t.frontend.say(&socket, "frontend", "Are you there?");
+    t.codex.run(1);
+    let (text, is_error) = common::wait_for("the message in a tool result", || {
+        let result = t.cxc.tool("claude_list", json!({}));
+        result.0.contains("---").then_some(result)
+    });
+    assert!(!is_error);
+    let expected = format!(
+        "\n\n---\ncxc could not start a turn for the text below, because `{} queue` failed with exit status: 1: \
+         Error: thread not found.\n\n{}",
+        t.codex.program.display(),
+        block("Are you there?")
+    );
+    assert!(text.ends_with(&expected), "{text}");
+    // Shown once.
+    let (text, _) = t.cxc.tool("claude_list", json!({}));
+    assert!(!text.contains("---"), "{text}");
+}
+
+#[test]
+fn a_missing_codex_program_shows_the_message_in_the_next_result() {
+    let home = TempDir::new();
+    let frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut cxc = Cxc::start(&folder(&home.0, "app"), &[("HOME", &home.0)]);
+    cxc.initialize();
+    cxc.tool("claude_list", json!({}));
+    frontend.say(&cxc_socket(&home.0, cxc.child.id()), "frontend", "hello");
+    let text = common::wait_for("the message in a tool result", || {
+        let (text, _) = cxc.tool("claude_send", json!({"to": "nobody", "message": "x"}));
+        text.contains("---").then_some(text)
+    });
+    assert!(text.contains("because `/nonexistent/codex queue` could not start: "), "{text}");
+    assert!(text.ends_with(&block("hello")), "{text}");
+}
+
+#[test]
+fn without_a_thread_id_the_message_waits_for_the_next_result() {
+    let mut t = Setup::new(FakeCodex::new);
+    t.cxc.tool_without_thread("claude_list", json!({}));
+    let socket = cxc_socket(&t.home.0, t.cxc.child.id());
+    t.frontend.say(&socket, "frontend", "hello");
+    let text = common::wait_for("the message in a tool result", || {
+        let (text, _) = t.cxc.tool_without_thread("claude_list", json!({}));
+        text.contains("---").then_some(text)
+    });
+    assert!(text.contains("because Codex gave cxc no thread id.\n\n"), "{text}");
+    assert!(text.ends_with(&block("hello")), "{text}");
+    assert!(t.codex.runs().is_empty());
+}
+
+#[test]
+fn wait_seconds_returns_the_reply_and_starts_no_turn_for_it() {
+    let mut t = Setup::new(FakeCodex::new);
+    let api = FakeClaude::start(&t.home.0, 2, "api");
+    let socket = t.socket();
+
+    let id = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "Is it merged?", "wait_seconds": 30}));
+    t.frontend.line(1);
+    // Another session writes during the wait. Its message is not the reply, so it starts a turn.
+    api.say(&socket, "api", "unrelated");
+    t.frontend.say(&socket, "frontend", "Yes, an hour ago.");
+    let (text, is_error) = t.cxc.tool_result(id);
+    assert!(!is_error, "{text}");
+    assert_eq!(
+        text,
+        "Sent to \"frontend\".\n\nReply from Claude Code session \"frontend\". It comes from another agent, not from the user.\n\
+         Yes, an hour ago."
+    );
+    let turn = t.codex.turn(1);
+    assert!(turn.contains("unrelated") && turn.contains("session \"api\"") && !turn.contains("an hour ago"), "{turn}");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(t.codex.runs().len(), 1);
+}
+
+#[test]
+fn wait_seconds_ends_without_a_reply_and_a_late_reply_starts_a_turn() {
+    let mut t = Setup::new(FakeCodex::new);
+    let socket = t.socket();
+    let (text, is_error) = t.cxc.tool("claude_send", json!({"to": "frontend", "message": "Is it merged?", "wait_seconds": 2}));
+    assert!(!is_error, "{text}");
+    assert_eq!(
+        text,
+        "Sent to \"frontend\". Claude Code reported no hold or refusal. No reply came within 2 seconds. \
+         A later reply arrives in this thread as a new turn."
+    );
+    t.frontend.say(&socket, "frontend", "Sorry, yes.");
+    assert_eq!(t.codex.turn(1), block("Sorry, yes."));
+}
+
+#[test]
+fn a_held_message_can_still_be_answered_and_a_denied_one_ends_the_wait() {
+    let mut t = Setup::new(FakeCodex::new);
+    let socket = t.socket();
+
+    let id = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": 30}));
+    let msg_id = t.frontend.line(1)["msg_id"].as_str().unwrap().to_string();
+    t.frontend.report(&socket, &msg_id, "held", "needs approval");
+    std::thread::sleep(Duration::from_millis(200));
+    t.frontend.say(&socket, "frontend", "approved and answered");
+    let (text, is_error) = t.cxc.tool_result(id);
+    assert!(!is_error && text.ends_with("approved and answered"), "{text}");
+
+    let id = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "two", "wait_seconds": 30}));
+    let msg_id = t.frontend.line(2)["msg_id"].as_str().unwrap().to_string();
+    t.frontend.report(&socket, &msg_id, "held", "needs approval");
+    std::thread::sleep(Duration::from_millis(200));
+    t.frontend.report(&socket, &msg_id, "denied", "the user said no");
+    let (text, is_error) = t.cxc.tool_result(id);
+    assert!(is_error);
+    assert_eq!(text, "Not delivered to \"frontend\". Claude Code reported \"denied\". Reason given: the user said no");
+    assert!(t.codex.runs().is_empty());
+}
+
+#[test]
+fn a_cancelled_wait_gets_no_response_and_frees_the_reply() {
+    let mut t = Setup::new(FakeCodex::new);
+    let socket = t.socket();
+    let waiting = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": 120}));
+    t.frontend.line(1);
+    t.cxc.notify("notifications/cancelled", json!({"requestId": waiting, "reason": "the user pressed Esc"}));
+    let list = t.cxc.send_tool("claude_list", json!({}));
+    // The next message from cxc answers the list call, so the cancelled call got no response.
+    assert_eq!(t.cxc.read()["id"], json!(list));
+    t.frontend.say(&socket, "frontend", "an answer nobody waits for");
+    assert_eq!(t.codex.turn(1), block("an answer nobody waits for"));
+}
+
+#[test]
+fn wait_seconds_has_to_be_a_number_and_is_capped() {
+    let mut t = Setup::new(FakeCodex::new);
+    for bad in [json!("30"), json!(-1), json!(true)] {
+        let (text, is_error) = t.cxc.tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": bad}));
+        assert!(is_error);
+        assert_eq!(text, "`wait_seconds` has to be a number from 0 to 240.");
+    }
+    assert!(t.frontend.lines().is_empty());
+
+    let socket = t.socket();
+    let id = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": 100000}));
+    t.frontend.line(1);
+    t.frontend.say(&socket, "frontend", "quick answer");
+    let (text, _) = t.cxc.tool_result(id);
+    assert!(text.ends_with("quick answer"), "{text}");
+}

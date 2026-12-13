@@ -9,7 +9,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-pub const THREAD: &str = "01a26d57-f522-7061-80cd-b51fcd440fed";
+/// A made-up thread id. No test may reach a real Codex thread.
+pub const THREAD: &str = "0199a7c4-3f2e-7b61-9d05-6c1e8f4a2b70";
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -44,6 +45,8 @@ impl Cxc {
     pub fn start(cwd: &Path, env: &[(&str, &Path)]) -> Cxc {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cxc"));
         command.arg("mcp").current_dir(cwd).env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        // Without this a test would run the `codex` of the machine. A test that needs one passes a `FakeCodex`.
+        command.env("CXC_CODEX_BIN", "/nonexistent/codex");
         for (key, value) in env {
             command.env(key, value);
         }
@@ -113,6 +116,12 @@ impl Cxc {
     pub fn send_tool(&mut self, name: &str, arguments: Value) -> u64 {
         let meta = json!({"threadId": THREAD, "x-codex-turn-metadata": {"thread_id": THREAD}});
         self.send("tools/call", json!({"name": name, "arguments": arguments, "_meta": meta}))
+    }
+
+    /// Calls a tool the way a client other than Codex does, without a thread id.
+    pub fn tool_without_thread(&mut self, name: &str, arguments: Value) -> (String, bool) {
+        let id = self.send("tools/call", json!({"name": name, "arguments": arguments}));
+        self.tool_result(id)
     }
 
     pub fn tool_result(&mut self, id: u64) -> (String, bool) {
@@ -249,4 +258,66 @@ pub fn folder(home: &Path, name: &str) -> PathBuf {
     let dir = home.join(name);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// A stand-in for the `codex` program. It records the arguments of every run.
+pub struct FakeCodex {
+    pub program: PathBuf,
+    runs: PathBuf,
+}
+
+impl FakeCodex {
+    pub fn new(home: &Path) -> FakeCodex {
+        FakeCodex::with_ending(home, "exit 0")
+    }
+
+    /// A `codex` that fails the way the real one does for a thread it does not know.
+    pub fn failing(home: &Path) -> FakeCodex {
+        FakeCodex::with_ending(home, "echo 'Error: thread not found' >&2\nexit 1")
+    }
+
+    fn with_ending(home: &Path, ending: &str) -> FakeCodex {
+        use std::os::unix::fs::PermissionsExt;
+        let (bin, runs) = (home.join("bin"), home.join("codex-runs"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        let program = bin.join("codex");
+        // cxc runs one `codex` at a time, so the count of files is a safe sequence number.
+        let script = format!(
+            "#!/bin/sh\ndir='{}'\nfile=\"$dir/$(printf '%04d' \"$(ls \"$dir\" | wc -l)\")\"\n\
+             for arg in \"$@\"; do printf '%s\\000' \"$arg\"; done > \"$file.tmp\"\nmv \"$file.tmp\" \"$file\"\n{ending}\n",
+            runs.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FakeCodex { program, runs }
+    }
+
+    /// The arguments of every finished run, oldest first.
+    pub fn runs(&self) -> Vec<Vec<String>> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&self.runs).unwrap().flatten().map(|entry| entry.path()).collect();
+        files.retain(|file| file.extension().is_none());
+        files.sort();
+        let arguments = |file: &PathBuf| {
+            let text = std::fs::read_to_string(file).unwrap();
+            text.split_terminator('\0').map(str::to_string).collect()
+        };
+        files.iter().map(arguments).collect()
+    }
+
+    /// Waits until `count` runs have finished, and returns the arguments of the last of them.
+    pub fn run(&self, count: usize) -> Vec<String> {
+        wait_for("a run of the fake codex", || {
+            let runs = self.runs();
+            (runs.len() >= count).then(|| runs[count - 1].clone())
+        })
+    }
+
+    /// The text of the turn that run number `count` asked for, after a check of the other arguments.
+    pub fn turn(&self, count: usize) -> String {
+        let arguments = self.run(count);
+        assert_eq!(arguments[..4], ["queue", "--thread", THREAD, "--message"]);
+        assert_eq!(arguments.len(), 5);
+        arguments[4].clone()
+    }
 }
