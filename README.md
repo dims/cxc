@@ -6,7 +6,7 @@ cxc lets the Claude Code sessions and the Codex CLI sessions on one machine send
 - From Claude Code you use what is already there, `ListAgents` and `SendMessage`.
 - A message to a Codex session starts a turn in it, and a message to a Claude Code session shows up in it, so no side has to poll.
 
-cxc was checked with Claude Code 2.1.346 and Codex CLI 0.177.4 on Linux.
+cxc was checked with Claude Code 2.1.346 and Codex CLI 0.177.4 on Linux, and with Claude Code 2.1.346 and Codex CLI 0.177.3 and 0.177.4 on macOS (Apple silicon).
 
 ## Install
 
@@ -55,7 +55,7 @@ args = ["mcp"]
 - **Full path.** The entry holds the full path of the program, so run `cxc setup` again after you move cxc. A newer version that `cargo install` puts in the same place needs no new setup.
 - **By hand.** You get the same entry when you run the `codex mcp add` command yourself, or when you add the three lines to the file. Write the full path, because `cxc doctor` reports an entry with a bare `cxc` as broken.
 - **Extra values.** `cxc setup` writes no `env` values, and `cxc setup --trust-sessions` writes one. If you registered cxc with `--env`, as [Troubleshooting](#troubleshooting) describes, a later `cxc setup` drops those values, so repeat the long command in its place, with `--env CXC_TRUST_SESSIONS=1` added when you want that option as well.
-- **Check.** `codex mcp get cxc` shows the entry, and `cxc doctor` checks that the program in it exists. Inside a new Codex session, `/mcp` shows `cxc: connected (2 tools)` after the first turn. Before that turn, Codex 0.177.4 shows `cxc: not started (2 tools)`, because it starts cxc with the first turn of a session.
+- **Check.** `codex mcp get cxc` shows the entry, and `cxc doctor` checks that the program in it exists. Inside a new Codex session, `/mcp` shows `cxc: connected (2 tools)` after the first turn. Before that turn, Codex 0.177.4 shows `cxc: not started (2 tools)`, because it starts cxc with the first turn of a session. On the Mac of the check, `/mcp` started cxc and showed `cxc: connected (2 tools)` before the first turn as well.
 - **Remove.** `cxc setup --remove` runs `codex mcp remove cxc`, and Codex takes the entry out of the file. A cxc process that serves open sessions keeps running until they end.
 
 ### cxc setup --trust-sessions
@@ -178,7 +178,7 @@ cxc also tells Codex, in the instructions of the MCP server, that such a message
 
 - Codex starts `cxc mcp` and talks to it over standard input and output. cxc speaks version 2026-07-28 of the MCP protocol, and also the three versions before it, which start with an `initialize` request.
 - With version 2026-07-28, which Codex 0.177.4 uses, Codex serves all sessions that run in the same folder with one cxc process. It gives each tool call the id of its session, and it tells cxc when a session has ended. With an earlier version, Codex starts one cxc process for each session.
-- At the first tool call of a session, cxc opens the Unix socket `cxc-<pid>.sock` in the folder where the Claude Code sessions have their sockets, and writes the file `<pid>.json` into `~/.claude/sessions`. On the Linux machine of the check, the socket folder is `/run/user/<uid>/cc-socks`. Claude Code finds other sessions through the files in `~/.claude/sessions`, so the Codex session appears in `ListAgents`.
+- At the first tool call of a session, cxc opens the Unix socket `cxc-<pid>.sock` in the folder where the Claude Code sessions have their sockets, and writes the file `<pid>.json` into `~/.claude/sessions`. The socket folder is `/run/user/<uid>/cc-socks` on the Linux machine of the check, and `/tmp/cc-socks` on the Mac of the check. Claude Code finds other sessions through the files in `~/.claude/sessions`, so the Codex session appears in `ListAgents`.
 - A further session of the same cxc process gets its own socket, `cxc-<pid>-<n>.sock`, and its own file. The name of that file is the process id followed by `<n>` in seven digits, e.g., `41270000001.json`, because Claude Code lists only files whose names are all digits.
 - For a message from Codex, cxc writes one line to the inbox socket of the Claude session, or to the socket of the cxc that serves the other Codex session.
 - For a message to Codex, Claude Code or the cxc of the sender writes one line to the socket of cxc. If a `session_send` call is waiting for an answer from that session, the call returns it. Otherwise cxc runs `codex queue --thread <id> --message <text>`, the Codex command that adds a message to a session that exists, and Codex starts a turn with that text. If `codex queue` fails, the text goes out with the result of the next tool call. The sender is not told about the failure, and the text stays unseen when the Codex session makes no further call to cxc.
@@ -199,11 +199,11 @@ Claude Code decides what to do with a message from another session. A session th
 - A message can hold 100,000 bytes. cxc refuses a longer one from Codex, and cuts a longer one from Claude with a note in the text.
 - `wait_seconds` stops at 240, because Codex ends a tool call after 300 seconds by default.
 - A `codex exec` run gets an answer only through `wait_seconds`. A message that arrives outside of such a call is not seen by the run.
-- After you close a Codex window, Codex keeps the session for about a minute (60 to 76 seconds in the tests). In that time the session is still listed, and a message still starts a turn in it, which no window shows.
+- After you close a Codex window, Codex keeps the session for about a minute (59 to 76 seconds in the tests). In that time the session is still listed, and a message still starts a turn in it, which no window shows.
 - If a cxc process dies, Codex reports "Transport closed" for both tools in the sessions that the process served, and does not start cxc again for them. A new Codex session gets a new cxc process.
 - Anthropic documents the inbox socket of a session. The files in `~/.claude/sessions` and the format of a message line are not documented, so an update of Claude Code can break cxc. `cxc doctor` reports a format it cannot read.
 - For the second and each later Codex session of one cxc process, cxc relies on Claude Code listing a registry file whose name is a number that is no process id. Claude Code 2.1.346 does so. If another version does not, only the first Codex session of each folder is listed there, and the other sessions can still send.
-- The tests run on Linux and macOS. Nobody has used cxc with real sessions on macOS yet. Windows is not supported.
+- The tests run on Linux and macOS, and cxc was checked with real sessions on both. Windows is not supported.
 - Claude Code shows every Codex session as idle, because cxc does not report whether Codex is busy. A message to a busy Codex session starts its turn after the current one.
 - A message to a Codex session gets no report of a hold or a refusal, because only Claude Code sends one. `session_send` says "Sent" when the line reached the cxc of the other session.
 
