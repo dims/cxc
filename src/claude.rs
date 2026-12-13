@@ -571,13 +571,13 @@ mod tests {
 
     #[test]
     fn parses_a_line_from_claude_code() {
-        // The line Claude Code 2.1.346 wrote in the phase 0 check, shortened.
-        let line = r#"{"msgV":1,"msg_id":"5769b4a4","type":"user","message":{"role":"user","content":"<cross-session-message from=\"uds:/run/user/1/cc-socks/9.sock\" from-name=\"Inter-session communication in Claude\" from-mode=\"prompting\">\nB1-ack: reply\nSecond line\n</cross-session-message>"},"priority":"next","from":"uds:/run/user/1/cc-socks/9.sock"}"#;
+        // A line as Claude Code 2.1.346 writes it, shortened.
+        let line = r#"{"msgV":1,"msg_id":"5769b4a4","type":"user","message":{"role":"user","content":"<cross-session-message from=\"uds:/run/user/1/cc-socks/9.sock\" from-name=\"frontend\" from-mode=\"prompting\">\nB1-ack: reply\nSecond line\n</cross-session-message>"},"priority":"next","from":"uds:/run/user/1/cc-socks/9.sock"}"#;
         assert_eq!(
             parse_line(line),
             Some(Line::Message {
                 from: "uds:/run/user/1/cc-socks/9.sock".into(),
-                from_name: Some("Inter-session communication in Claude".into()),
+                from_name: Some("frontend".into()),
                 text: "B1-ack: reply\nSecond line".into(),
             })
         );
