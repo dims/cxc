@@ -149,6 +149,29 @@ fn doctor_says_when_it_cannot_see_the_claude_sessions() {
     assert!(!out.contains("No Claude Code session is running"), "{out}");
 }
 
+// Only macOS has `sandbox-exec`, the sandbox that Codex puts around the commands it runs itself there. The processes
+// of the sessions stay visible in it, and a connection to a Unix socket fails with "Operation not permitted".
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_says_when_a_sandbox_blocks_the_sockets() {
+    let home = TempDir::new();
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let entry = format!(
+        "{{\"name\":\"cxc\",\"enabled\":true,\"transport\":{{\"type\":\"stdio\",\"command\":\"{CXC}\",\"args\":[\"mcp\"]}}}}"
+    );
+    let codex = answering_codex(&home.0, Some(&entry));
+    let profile = "(version 1)(allow default)(deny network-outbound (remote unix-socket))";
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.args(["-p", profile, CXC, "doctor"]).env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    let output = command.env("HOME", &home.0).env("CXC_CODEX_BIN", &codex).output().unwrap();
+    let out = String::from_utf8(output.stdout).unwrap();
+    let note = "note  The system refused a connection to the sockets of these Claude Code sessions \
+                with \"Operation not permitted\": \"frontend\". A sandbox does that";
+    assert!(out.starts_with(note) && out.contains("type `!cxc doctor` in Codex"), "{out}");
+    assert!(!out.contains("FAIL") && !out.contains("Restart that session"), "{out}");
+    assert_eq!(output.status.code(), Some(0), "{out}");
+}
+
 #[test]
 fn usage_and_version() {
     let home = TempDir::new();

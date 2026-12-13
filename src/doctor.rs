@@ -61,16 +61,28 @@ fn claude_side(report: &mut Report) {
     } else if without_socket > 0 {
         report.note(&format!("{without_socket} running Claude Code sessions have no inbox socket and cannot get messages."));
     }
+    let mut blocked = Vec::new();
     for session in &sessions {
         let name = if session.name.is_empty() { "(no name)".to_string() } else { format!("\"{}\"", session.name) };
         // Claude Code makes the same empty connection when it lists its peers.
         match UnixStream::connect(&session.socket) {
             Ok(_) => report.ok(&format!("Claude Code session {name} ({}) in {} accepts messages.", session.status, session.cwd)),
+            // The sandbox of macOS leaves the processes visible and refuses the connection with EPERM.
+            // A session that is gone gives another error, so a restart is the wrong advice here.
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => blocked.push(name),
             Err(e) => report.fail(&format!(
                 "Claude Code session {name} does not accept connections on {}: {e}. Restart that session.",
                 session.socket.display()
             )),
         }
+    }
+    if !blocked.is_empty() {
+        report.note(&format!(
+            "The system refused a connection to the sockets of these Claude Code sessions with \"Operation not permitted\": {}. \
+             A sandbox does that, which is the case when Codex runs this command itself. Run `cxc doctor` in a terminal, \
+             or type `!cxc doctor` in Codex.",
+            blocked.join(", ")
+        ));
     }
     if let Some(dir) = claude::socket_dir(&live) {
         match claude::check_private(&dir) {

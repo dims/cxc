@@ -101,7 +101,7 @@ To check a Claude Code session, `cxc doctor` opens a connection to the inbox soc
 | `!cxc doctor` | Codex runs the command as your own shell command, with the same result as in a terminal. |
 | `!cxc setup` | The command works as in a terminal, and the session you typed it in stays as it was. |
 
-Do not ask Codex to run `cxc doctor` or `cxc setup` for you. Codex puts a sandbox around the commands it runs itself, unless you turned the sandbox off. Inside the sandbox `cxc doctor` cannot see the Claude Code sessions and says so, and `cxc setup` fails because the folder of Codex is read-only there.
+Do not ask Codex to run `cxc doctor` or `cxc setup` for you. Codex puts a sandbox around the commands it runs itself, unless you turned the sandbox off. Inside the sandbox `cxc doctor` cannot see the Claude Code sessions on Linux, and cannot connect to their sockets on macOS. It says so in a `note` line. `cxc setup` fails because the folder of Codex is read-only there.
 
 ## Use from Codex
 
