@@ -254,6 +254,12 @@ pub fn records_without_socket() -> usize {
     records.filter(|record| !record["messagingSocketPath"].is_string() && alive(pid_of(record), None)).count()
 }
 
+/// True when the registry lists Claude Code sessions of another pid domain. This process cannot see their processes,
+/// which is the case inside a sandbox or a container that shares the home folder.
+pub fn sessions_out_of_sight() -> bool {
+    records().iter().any(|(_, record)| record["kind"].is_string() && record["entrypoint"] != ENTRYPOINT && !same_domain(record))
+}
+
 fn pid_of(record: &Value) -> u32 {
     record["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0)
 }

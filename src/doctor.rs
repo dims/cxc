@@ -50,6 +50,12 @@ fn claude_side(report: &mut Report) {
              Claude Code may have changed the format of these files. cxc was checked with Claude Code 2.1.346.",
             registry.display()
         ));
+    } else if sessions.is_empty() && claude::sessions_out_of_sight() {
+        report.note(&format!(
+            "Claude Code sessions are listed in {}, but their processes cannot be seen from here. A sandbox or a container hides them, \
+             which is the case when Codex runs this command itself. Run `cxc doctor` in a terminal, or type `!cxc doctor` in Codex.",
+            registry.display()
+        ));
     } else if sessions.is_empty() {
         report.note("No Claude Code session is running. cxc needs one to talk to, so start one and run the check again.");
     } else if without_socket > 0 {
@@ -102,7 +108,7 @@ fn codex_side(report: &mut Report) {
     };
     let command = entry["transport"]["command"].as_str().unwrap_or("");
     if entry["enabled"] == false {
-        report.fail("The cxc entry in Codex is disabled. Enable it in ~/.codex/config.toml, or run `cxc setup` again.");
+        report.fail("The cxc entry in Codex is disabled. Run `cxc setup` again, which writes an enabled entry.");
     } else if entry["transport"]["args"] != serde_json::json!(["mcp"]) || !std::path::Path::new(command).is_file() {
         report.fail(&format!("Codex starts cxc as `{command}`, and that does not work. Run `cxc setup` again."));
     } else {

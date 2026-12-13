@@ -124,6 +124,21 @@ fn doctor_points_at_a_changed_registry_format() {
     assert!(out.contains("FAIL  1 running Claude Code sessions are listed in") && out.contains("changed the format"), "{out}");
 }
 
+// Only Linux has pid namespaces, and only there cxc compares the pid domain of a registry file with its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_says_when_it_cannot_see_the_claude_sessions() {
+    let home = TempDir::new();
+    let sessions = home.0.join(".claude/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    // A session of another pid namespace. A command that Codex runs in its sandbox sees every session like this.
+    let record = r#"{"pid": 7, "kind": "interactive", "name": "frontend", "messagingSocketPath": "/s/7.sock", "pidDomain": "linux:0:pid:[1]"}"#;
+    std::fs::write(sessions.join("7.json"), record).unwrap();
+    let (_, out, _) = cxc(&home.0, &answering_codex(&home.0, None), &["doctor"]);
+    assert!(out.contains("note  Claude Code sessions are listed in") && out.contains("type `!cxc doctor` in Codex"), "{out}");
+    assert!(!out.contains("No Claude Code session is running"), "{out}");
+}
+
 #[test]
 fn usage_and_version() {
     let home = TempDir::new();
