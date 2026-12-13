@@ -33,7 +33,15 @@ pub fn queue(thread: &str, text: &str) -> Result<(), String> {
     let mut command = Command::new(&program);
     // The text is one argument and no shell is involved, so nothing in the text is run.
     command.args(["queue", "--thread", thread, "--message", &clip(text)]);
-    run(command, QUEUE_TIMEOUT).map_err(|e| format!("`{} queue` {e}", Path::new(&program).display()))
+    run(command, QUEUE_TIMEOUT).map(drop).map_err(|e| format!("`{} queue` {e}", Path::new(&program).display()))
+}
+
+/// Runs `codex` with these arguments and returns what it printed.
+pub fn output(args: &[&str]) -> Result<String, String> {
+    let program = program();
+    let mut command = Command::new(&program);
+    command.args(args);
+    run(command, QUEUE_TIMEOUT).map_err(|e| format!("`{} {}` {e}", Path::new(&program).display(), args.join(" ")))
 }
 
 /// Cuts a text that is too long for one argument, at a character boundary, and says so in the text.
@@ -52,19 +60,24 @@ fn clip(text: &str) -> String {
     )
 }
 
-/// Runs a command to its end. On failure the error holds the last lines the command wrote.
-fn run(mut command: Command, timeout: Duration) -> Result<(), String> {
-    // The standard output of cxc is the connection to Codex, so the child must not write to it.
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| format!("could not start: {e}"))?;
-    let mut stderr = child.stderr.take();
-    let errors = std::thread::spawn(move || {
+/// Reads a pipe of a child to its end on another thread, so that the child never waits for a reader.
+fn collect(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(stderr) = stderr.as_mut() {
-            let _ = stderr.read_to_end(&mut bytes);
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
         }
         String::from_utf8_lossy(&bytes).into_owned()
-    });
+    })
+}
+
+/// Runs a command to its end and returns what it printed. On failure the error holds the last lines
+/// that the command wrote to its error output.
+fn run(mut command: Command, timeout: Duration) -> Result<String, String> {
+    // The standard output of cxc is the connection to Codex, so the child must not write to it.
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| format!("could not start: {e}"))?;
+    let (printed, errors) = (collect(child.stdout.take()), collect(child.stderr.take()));
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -79,7 +92,7 @@ fn run(mut command: Command, timeout: Duration) -> Result<(), String> {
         }
     };
     if status.success() {
-        return Ok(());
+        return Ok(printed.join().unwrap_or_default());
     }
     let errors = errors.join().unwrap_or_default();
     let mut last: Vec<&str> = errors.lines().map(str::trim).filter(|line| !line.is_empty()).rev().take(3).collect();
@@ -130,7 +143,7 @@ mod tests {
 
     #[test]
     fn run_reports_success_failure_and_a_missing_program() {
-        assert_eq!(run(sh("exit 0"), Duration::from_secs(5)), Ok(()));
+        assert_eq!(run(sh("echo printed; echo ignored >&2"), Duration::from_secs(5)), Ok("printed\n".into()));
         let failed = run(sh("echo one >&2; echo; echo two >&2; echo three >&2; echo four >&2; exit 3"), Duration::from_secs(5));
         assert_eq!(failed, Err("failed with exit status: 3: two | three | four".into()));
         assert_eq!(run(sh("exit 1"), Duration::from_secs(5)), Err("failed with exit status: 1: it wrote no error text".into()));

@@ -245,6 +245,15 @@ fn records() -> Vec<(PathBuf, Value)> {
         .collect()
 }
 
+/// The number of registry files of running processes that name no socket, so cxc cannot reach them.
+/// When every file is like that, a Claude Code update has probably changed the format.
+pub fn records_without_socket() -> usize {
+    let Some(Ok(dir)) = registry_dir().map(fs::read_dir) else { return 0 };
+    let records = dir.flatten().filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"));
+    let records = records.filter_map(|entry| serde_json::from_str::<Value>(&fs::read_to_string(entry.path()).ok()?).ok());
+    records.filter(|record| !record["messagingSocketPath"].is_string() && alive(pid_of(record), None)).count()
+}
+
 fn pid_of(record: &Value) -> u32 {
     record["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0)
 }
@@ -275,16 +284,31 @@ pub fn sessions() -> Vec<Session> {
     live
 }
 
-/// Removes registry files and sockets that an earlier cxc left behind when it was killed.
-fn remove_stale() {
+/// The file name of the socket of the cxc process `pid`. The prefix tells a later cxc which leftover
+/// sockets in Claude Code's folder are its own.
+fn socket_name(pid: u32) -> String {
+    format!("cxc-{pid}.sock")
+}
+
+/// Removes the registry files that an earlier cxc left behind when it was killed.
+fn remove_stale_records() {
     for (file, record) in records() {
         let pid = pid_of(&record);
         if record["entrypoint"] == ENTRYPOINT && pid != std::process::id() && !alive(pid, record["procStart"].as_str()) {
-            let socket = PathBuf::from(record["messagingSocketPath"].as_str().unwrap_or(""));
-            if socket.file_name().is_some_and(|name| name.to_string_lossy() == format!("{pid}.sock")) {
-                let _ = fs::remove_file(socket);
-            }
             let _ = fs::remove_file(file);
+        }
+    }
+}
+
+/// Removes the sockets that an earlier cxc left behind when it was killed. They are found by name,
+/// because Claude Code removes the registry file of a dead process itself and leaves the socket.
+fn remove_stale_sockets(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|name| name.strip_prefix("cxc-")?.strip_suffix(".sock")?.parse::<u32>().ok());
+        if pid.is_some_and(|pid| pid != std::process::id() && socket_name(pid) == name.to_string_lossy() && !alive(pid, None)) {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -344,12 +368,12 @@ pub fn unique_name(base: &str, live: &[Session]) -> String {
 }
 
 /// The folder that the live Claude Code sessions listen in. cxc listens in the same folder.
-fn socket_dir(live: &[Session]) -> Option<PathBuf> {
+pub fn socket_dir(live: &[Session]) -> Option<PathBuf> {
     let dirs: Vec<&Path> = live.iter().filter(|s| s.claude).filter_map(|s| s.socket.parent()).collect();
     dirs.iter().max_by_key(|dir| dirs.iter().filter(|d| d == dir).count()).map(|dir| dir.to_path_buf())
 }
 
-fn check_private(dir: &Path) -> Result<(), String> {
+pub fn check_private(dir: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
         return Err(format!("{} is not a private folder of this user", dir.display()));
@@ -396,13 +420,14 @@ impl Peer {
     /// with the number of its connection. Each connection has its own thread, so lines of two connections
     /// can reach `on_line` in either order, and the number says which connection came first.
     pub fn register(cwd: &Path, on_line: impl Fn(u64, Line) + Send + Sync + 'static) -> Result<Peer, String> {
-        remove_stale();
+        remove_stale_records();
         let live = sessions();
         let dir = socket_dir(&live).ok_or("no Claude Code session is running on this machine")?;
         check_private(&dir)?;
+        remove_stale_sockets(&dir);
 
         let pid = std::process::id();
-        let socket = dir.join(format!("{pid}.sock"));
+        let socket = dir.join(socket_name(pid));
         if fs::symlink_metadata(&socket).is_ok() {
             if UnixStream::connect(&socket).is_ok() {
                 return Err(format!("another process is listening on {}", socket.display()));

@@ -40,11 +40,12 @@ fn list_shows_the_sessions_and_registers_this_one() {
     assert_eq!(record["entrypoint"], "cxc");
     assert_eq!(record["peerProtocol"], 1);
     assert_eq!(record["status"], "idle");
-    assert_eq!(record["cwd"], home.0.join("My App").to_str().unwrap());
+    // The real path, because `/tmp` is a link on macOS.
+    assert_eq!(record["cwd"], home.0.join("My App").canonicalize().unwrap().to_str().unwrap());
     assert!(record["procStart"].is_string());
     assert!(record.get("kind").is_none());
     let socket = cxc_socket(&home.0, pid);
-    assert_eq!(socket, home.0.join(format!("socks/{pid}.sock")));
+    assert_eq!(socket, home.0.join(format!("socks/cxc-{pid}.sock")));
     assert_eq!(mode(&socket), 0o600);
     assert_eq!(mode(&home.0.join(format!(".claude/sessions/{pid}.json"))), 0o600);
 }
@@ -239,9 +240,20 @@ fn files_of_a_dead_cxc_are_removed() {
     let mut gone = std::process::Command::new("true").spawn().unwrap();
     let dead = gone.id();
     gone.wait().unwrap();
-    let old_socket = home.0.join(format!("socks/{dead}.sock"));
+    let old_socket = home.0.join(format!("socks/cxc-{dead}.sock"));
     let old_file = home.0.join(format!(".claude/sessions/{dead}.json"));
     std::fs::write(&old_socket, "").unwrap();
+    // Claude Code removes the registry file of a dead process itself, so a socket can be left alone.
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let lone_socket = home.0.join(format!("socks/cxc-{}.sock", gone.id()));
+    gone.wait().unwrap();
+    std::fs::write(&lone_socket, "").unwrap();
+    // Files that are not from cxc stay, also when their process is gone.
+    let other_socket = home.0.join(format!("socks/{dead}.sock"));
+    let other_file = home.0.join(".claude/sessions/7.json");
+    std::fs::write(&other_socket, "").unwrap();
+    std::fs::write(&other_file, json!({"pid": dead, "kind": "interactive", "messagingSocketPath": other_socket}).to_string())
+        .unwrap();
     let record =
         json!({"pid": dead, "name": "codex-my-app", "entrypoint": "cxc", "procStart": "1", "messagingSocketPath": old_socket});
     std::fs::write(&old_file, record.to_string()).unwrap();
@@ -250,7 +262,8 @@ fn files_of_a_dead_cxc_are_removed() {
     let (text, _) = cxc.tool("claude_list", json!({}));
     // The name of the dead process is free again.
     assert!(text.starts_with("This Codex session is \"codex-my-app\"."), "{text}");
-    assert!(!old_socket.exists() && !old_file.exists());
+    assert!(!old_socket.exists() && !old_file.exists() && !lone_socket.exists());
+    assert!(other_socket.exists() && other_file.exists());
 }
 
 #[test]
