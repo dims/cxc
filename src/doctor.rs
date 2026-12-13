@@ -114,7 +114,7 @@ fn codex_side(report: &mut Report) {
     } else if entry["transport"]["args"] != serde_json::json!(["mcp"]) || !std::path::Path::new(command).is_file() {
         report.fail(&format!("Codex starts cxc as `{command}`, and that does not work. Run `cxc setup` again."));
     } else {
-        report.ok(&format!("Codex starts `{command} mcp` with every new session."));
+        report.ok(&format!("Codex starts `{command} mcp` for its new sessions."));
         if entry["transport"]["env"][bridge::TRUST_ENV] == "1" {
             report.note("Codex is told to act on messages from other sessions without asking you first. Run `cxc setup` to turn that off.");
         }

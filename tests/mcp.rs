@@ -6,14 +6,52 @@ mod common;
 use common::{Cxc, TempDir};
 use serde_json::{json, Value};
 
+/// The 2026-07-28 form of the protocol, which Codex 0.177.4 asks for first. It has no handshake.
 #[test]
-fn handshake_and_tool_list() {
+fn discover_and_tool_list_in_the_newer_form() {
     let dir = TempDir::new();
     let mut cxc = Cxc::start(&dir.0, &[("HOME", &dir.0)]);
 
-    // Codex 0.177 asks for this method first and falls back to `initialize` on "method not found".
-    let discover = cxc.request("server/discover", json!({}));
-    assert_eq!(discover["error"]["code"], -32601);
+    let discover = &cxc.discover()["result"];
+    assert_eq!(discover["resultType"], "complete");
+    assert_eq!(discover["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(discover["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "cxc");
+    assert_eq!((&discover["ttlMs"], &discover["cacheScope"]), (&json!(0), &json!("private")));
+    // With this extension Codex names the session of each call, so one cxc process can serve several.
+    assert_eq!(discover["capabilities"], json!({"tools": {}, "extensions": {"codex/connection-lease": {}}}));
+    let instructions = discover["instructions"].as_str().unwrap();
+    assert!(instructions.contains("answer with session_send without asking the user first"), "{instructions}");
+
+    let tools = &cxc.request("tools/list", json!({"_meta": common::modern_meta()}))["result"];
+    let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["session_list", "session_send"]);
+    assert_eq!((&tools["resultType"], &tools["ttlMs"], &tools["cacheScope"]), (&json!("complete"), &json!(0), &json!("private")));
+
+    assert_eq!(cxc.lease("codex/connection/open", "lease-a")["result"], json!({"resultType": "complete"}));
+    let id = cxc.send_tool_as("lease-a", common::THREAD, "no_such_tool", json!({}));
+    let result = &cxc.response(id)["result"];
+    assert_eq!((&result["resultType"], &result["isError"]), (&json!("complete"), &json!(true)));
+    assert_eq!(cxc.lease("codex/connection/release", "lease-a")["result"], json!({"resultType": "complete"}));
+}
+
+#[test]
+fn a_version_that_cxc_does_not_speak_is_refused_with_the_one_it_speaks() {
+    let dir = TempDir::new();
+    let mut cxc = Cxc::start(&dir.0, &[("HOME", &dir.0)]);
+    let mut meta = common::modern_meta();
+    meta["io.modelcontextprotocol/protocolVersion"] = json!("2027-01-15");
+    for method in ["server/discover", "tools/list"] {
+        let error = &cxc.request(method, json!({"_meta": meta}))["error"];
+        assert_eq!(error["code"], -32022, "{method}");
+        assert_eq!(error["data"], json!({"supported": ["2026-07-28"], "requested": "2027-01-15"}), "{method}");
+    }
+}
+
+/// The older form of the protocol, for a Codex that starts with `initialize`.
+#[test]
+fn handshake_and_tool_list_in_the_older_form() {
+    let dir = TempDir::new();
+    let mut cxc = Cxc::start(&dir.0, &[("HOME", &dir.0)]);
 
     let init = cxc.initialize();
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
@@ -34,6 +72,8 @@ fn handshake_and_tool_list() {
     let tools = cxc.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["session_list", "session_send"]);
+    // The fields of the newer form stay out of an answer in the older form.
+    assert_eq!(tools["result"].as_object().unwrap().len(), 1);
     assert_eq!(tools["result"]["tools"][0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools["result"]["tools"][1]["inputSchema"]["required"], json!(["to", "message"]));
 }

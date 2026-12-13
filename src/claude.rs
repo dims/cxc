@@ -12,8 +12,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TAG: &str = "cross-session-message";
@@ -290,14 +290,13 @@ fn same_domain(record: &Value) -> bool {
     }
 }
 
-/// The live sessions other than this process, sorted by name.
+/// The live sessions, sorted by name. One cxc process can serve several Codex sessions, so the sessions
+/// that this process registered are in the list as well, and a caller leaves out its own.
 pub fn sessions() -> Vec<Session> {
     let text = |record: &Value, key: &str| record[key].as_str().unwrap_or("").to_string();
     let mut live: Vec<Session> = records()
         .into_iter()
-        .filter(|(_, record)| {
-            pid_of(record) != std::process::id() && same_domain(record) && alive(pid_of(record), record["procStart"].as_str())
-        })
+        .filter(|(_, record)| same_domain(record) && alive(pid_of(record), record["procStart"].as_str()))
         .map(|(_, record)| Session {
             name: text(&record, "name"),
             cwd: text(&record, "cwd"),
@@ -312,10 +311,32 @@ pub fn sessions() -> Vec<Session> {
     live
 }
 
-/// The file name of the socket of the cxc process `pid`. The prefix tells a later cxc which leftover
-/// sockets in Claude Code's folder are its own.
-fn socket_name(pid: u32) -> String {
-    format!("cxc-{pid}.sock")
+/// The file name of the socket of the cxc process `pid`, for its registration number `index`. The prefix
+/// tells a later cxc which leftover sockets in Claude Code's folder are its own.
+fn socket_name(pid: u32, index: u32) -> String {
+    match index {
+        0 => format!("cxc-{pid}.sock"),
+        _ => format!("cxc-{pid}-{index}.sock"),
+    }
+}
+
+/// The name of the registry file for registration number `index` of the process `pid`. Claude Code 2.1.346
+/// lists only files whose names are all digits, and it listed a file with a longer number while the process
+/// in its `pid` field ran. The first registration has the name Claude Code itself uses. The seven digits put
+/// a later one above every process id.
+fn registry_name(pid: u32, index: u32) -> String {
+    match index {
+        0 => format!("{pid}.json"),
+        _ => format!("{pid}{index:07}.json"),
+    }
+}
+
+/// The process id in the name of a socket that a cxc made, `cxc-<pid>.sock` or `cxc-<pid>-<number>.sock`.
+fn socket_owner(name: &str) -> Option<u32> {
+    let mut parts = name.strip_prefix("cxc-")?.strip_suffix(".sock")?.split('-');
+    let (pid, index) = (parts.next()?, parts.next());
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(pid) && index.map_or(true, digits) && parts.next().is_none()).then(|| pid.parse().ok())?
 }
 
 /// Removes the registry files that an earlier cxc left behind when it was killed.
@@ -323,7 +344,7 @@ fn remove_stale_records() {
     for (file, record) in records() {
         let pid = pid_of(&record);
         let from_cxc = record["entrypoint"] == ENTRYPOINT && same_domain(&record);
-        if from_cxc && pid != std::process::id() && !alive(pid, record["procStart"].as_str()) {
+        if from_cxc && !alive(pid, record["procStart"].as_str()) {
             let _ = fs::remove_file(file);
         }
     }
@@ -334,10 +355,9 @@ fn remove_stale_records() {
 fn remove_stale_sockets(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let pid = name.to_str().and_then(|name| name.strip_prefix("cxc-")?.strip_suffix(".sock")?.parse::<u32>().ok());
-        let dead =
-            pid.is_some_and(|pid| pid != std::process::id() && socket_name(pid) == name.to_string_lossy() && !alive(pid, None));
+        let pid = entry.file_name().to_str().and_then(socket_owner);
+        // An earlier process can have had the id of this one, and then only the connection tells its socket apart.
+        let dead = pid.is_some_and(|pid| pid == std::process::id() || !alive(pid, None));
         // A socket that still accepts connections belongs to a running cxc, for example one in a container.
         if dead && UnixStream::connect(entry.path()).is_err() {
             let _ = fs::remove_file(entry.path());
@@ -429,11 +449,25 @@ pub fn check_private(dir: &Path) -> Result<(), String> {
 }
 
 // Paths for the signal handler, which may only call functions that are safe inside a signal handler.
-static SOCKET_PATH: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
-static REGISTRY_PATH: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
+// Each registration holds two places, for its socket and its registry file, until it closes.
+static PATHS: [AtomicPtr<libc::c_char>; 128] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 128];
+/// The number of the next registration of this process. The lock also keeps two registrations apart.
+static NEXT_REGISTRATION: Mutex<u32> = Mutex::new(0);
+/// Held while the file mode mask is changed and while a child process starts, so that no child gets that mask.
+pub static MASK_LOCK: Mutex<()> = Mutex::new(());
+
+/// Puts `path` where the signal handler finds it, and returns the place. `None` when all places are taken,
+/// and then a later cxc removes the file if a signal ends this process.
+fn remember(path: &Path) -> Option<usize> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?.into_raw();
+    let free = |slot: &AtomicPtr<libc::c_char>| {
+        slot.compare_exchange(std::ptr::null_mut(), path, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    };
+    PATHS.iter().position(free)
+}
 
 extern "C" fn remove_and_exit(_signal: libc::c_int) {
-    for path in [&SOCKET_PATH, &REGISTRY_PATH] {
+    for path in &PATHS {
         let path = path.load(Ordering::SeqCst);
         if !path.is_null() {
             unsafe { libc::unlink(path) };
@@ -442,7 +476,7 @@ extern "C" fn remove_and_exit(_signal: libc::c_int) {
     unsafe { libc::_exit(0) }
 }
 
-/// Makes INT, TERM and HUP remove cxc's socket and registry file before the process ends.
+/// Makes INT, TERM and HUP remove cxc's sockets and registry files before the process ends.
 pub fn remove_on_signal() {
     let handler = remove_and_exit as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -461,6 +495,9 @@ pub struct Peer {
     folder: String,
     /// The registry file as written. `rename` writes it again with another name.
     record: Mutex<Value>,
+    /// The places of the two files in `PATHS`.
+    remembered: Vec<usize>,
+    closed: Arc<AtomicBool>,
 }
 
 impl Peer {
@@ -469,6 +506,9 @@ impl Peer {
     /// with the number of its connection. Each connection has its own thread, so lines of two connections
     /// can reach `on_line` in either order, and the number says which connection came first.
     pub fn register(cwd: &Path, work: Option<&str>, on_line: impl Fn(u64, Line) + Send + Sync + 'static) -> Result<Peer, String> {
+        // Codex can serve several of its sessions with one cxc process, and each of them registers here.
+        let mut next = NEXT_REGISTRATION.lock().unwrap();
+        let index = *next;
         remove_stale_records();
         let live = sessions();
         let dir = socket_dir(&live)
@@ -479,8 +519,8 @@ impl Peer {
         let pid = std::process::id();
         // Everything that can fail comes before the socket, so that a failure leaves no socket behind.
         let started = proc_start(pid).ok_or("cannot read the start time of this process")?;
-        let registry_file = registry_dir().ok_or("HOME is not set")?.join(format!("{pid}.json"));
-        let socket = dir.join(socket_name(pid));
+        let registry_file = registry_dir().ok_or("HOME is not set")?.join(registry_name(pid, index));
+        let socket = dir.join(socket_name(pid, index));
         if fs::symlink_metadata(&socket).is_ok() {
             if UnixStream::connect(&socket).is_ok() {
                 return Err(format!("another process is listening on {}", socket.display()));
@@ -488,9 +528,11 @@ impl Peer {
             fs::remove_file(&socket).map_err(|e| format!("cannot remove the old {}: {e}", socket.display()))?;
         }
         // With this mask the socket is private from the moment it exists.
+        let masked = MASK_LOCK.lock().unwrap();
         let mask = unsafe { libc::umask(0o177) };
         let listener = UnixListener::bind(&socket);
         unsafe { libc::umask(mask) };
+        drop(masked);
         let listener = listener.map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
 
         let folder = cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -513,15 +555,19 @@ impl Peer {
             let _ = fs::remove_file(&socket);
             return Err(format!("cannot write {}: {e}", registry_file.display()));
         }
-        for (slot, path) in [(&SOCKET_PATH, &socket), (&REGISTRY_PATH, &registry_file)] {
-            if let Ok(path) = CString::new(path.as_os_str().as_bytes()) {
-                slot.store(path.into_raw(), Ordering::SeqCst);
-            }
-        }
+        let remembered = [&socket, &registry_file].into_iter().filter_map(|path| remember(path)).collect();
+        *next += 1;
+        drop(next);
 
-        let on_line = std::sync::Arc::new(on_line);
+        let on_line = Arc::new(on_line);
+        let closed = Arc::new(AtomicBool::new(false));
+        let ended = closed.clone();
         std::thread::spawn(move || {
             for (number, conn) in (0u64..).zip(listener.incoming()) {
+                // `close` connects once, so that this thread ends and the listener closes with it.
+                if ended.load(Ordering::SeqCst) {
+                    break;
+                }
                 let Ok(conn) = conn else {
                     // For example too many open files. Wait, so that the loop does not spin.
                     std::thread::sleep(Duration::from_millis(200));
@@ -539,7 +585,7 @@ impl Peer {
                 });
             }
         });
-        Ok(Peer { socket, registry_file, folder, record: Mutex::new(record) })
+        Ok(Peer { socket, registry_file, folder, record: Mutex::new(record), remembered, closed })
     }
 
     pub fn name(&self) -> String {
@@ -550,8 +596,10 @@ impl Peer {
     /// so it uses the new name from then on.
     pub fn rename(&self, work: &str) -> Result<(), String> {
         let mut record = self.record.lock().unwrap();
-        // `sessions` leaves this process out, so a name that only this session holds counts as free.
-        let name = unique_name(&peer_name(&self.folder, Some(work)), &sessions());
+        // Without this session in the list, a name that only this session holds counts as free.
+        let mut others = sessions();
+        others.retain(|session| session.socket != self.socket);
+        let name = unique_name(&peer_name(&self.folder, Some(work)), &others);
         if record["name"] == name.as_str() {
             return Ok(());
         }
@@ -568,10 +616,16 @@ impl Peer {
         address(&self.socket)
     }
 
-    /// Removes the socket and the registry file.
+    /// Removes the socket and the registry file, and stops listening.
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.socket);
         let _ = fs::remove_file(&self.socket);
         let _ = fs::remove_file(&self.registry_file);
+        // The text of the path stays allocated, because the signal handler can be reading it.
+        for place in &self.remembered {
+            PATHS[*place].store(std::ptr::null_mut(), Ordering::SeqCst);
+        }
     }
 }
 
@@ -696,6 +750,21 @@ mod tests {
         assert_eq!(peer_name("My App", Some("Scheduler flake!")), "codex-my-app-scheduler-flake");
         assert_eq!(peer_name("", Some("??")), "codex");
         assert_eq!(peer_name("app", Some(&"x".repeat(60))).len(), "codex-app-".len() + 40);
+    }
+
+    #[test]
+    fn file_names_of_a_second_registration() {
+        assert_eq!((socket_name(4242, 0), registry_name(4242, 0)), ("cxc-4242.sock".into(), "4242.json".into()));
+        assert_eq!((socket_name(4242, 3), registry_name(4242, 3)), ("cxc-4242-3.sock".into(), "42420000003.json".into()));
+        // Above the highest process id of Linux, so the name is never that of another process.
+        assert!(registry_name(1, 1).strip_suffix(".json").unwrap().parse::<u64>().unwrap() > 4_194_304);
+        assert_eq!(socket_owner("cxc-4242.sock"), Some(4242));
+        assert_eq!(socket_owner("cxc-4242-3.sock"), Some(4242));
+        for other in
+            ["4242.sock", "cxc-.sock", "cxc-+42.sock", "cxc-42-.sock", "cxc-42-3-1.sock", "cxc-42.sock.bak", "cxc-x.sock"]
+        {
+            assert_eq!(socket_owner(other), None, "{other}");
+        }
     }
 
     #[test]

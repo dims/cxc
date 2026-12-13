@@ -11,6 +11,17 @@ use std::time::{Duration, Instant};
 
 /// A made-up thread id. No test may reach a real Codex thread.
 pub const THREAD: &str = "0199a7c4-3f2e-7b61-9d05-6c1e8f4a2b70";
+/// A second made-up thread id, for a second Codex session in one cxc process.
+pub const THREAD_B: &str = "0199a7c4-3f2e-7b61-9d05-6c1e8f4a2b71";
+
+/// What Codex 0.177.4 puts into the `_meta` of every request in the 2026-07-28 form of the protocol.
+pub fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "codex-mcp-client", "title": "Codex", "version": "0.177.4"},
+        "io.modelcontextprotocol/clientCapabilities": {"extensions": {"codex/connection-lease": {}}},
+    })
+}
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -38,6 +49,8 @@ pub struct Cxc {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// Responses that were read while a test waited for another one.
+    early: Vec<Value>,
 }
 
 impl Cxc {
@@ -53,7 +66,7 @@ impl Cxc {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        Cxc { child, stdin, stdout, next_id: 0 }
+        Cxc { child, stdin, stdout, next_id: 0, early: Vec::new() }
     }
 
     /// Writes one raw line, for input that is not valid JSON.
@@ -81,8 +94,12 @@ impl Cxc {
         self.next_id
     }
 
-    /// Reads responses until the one with this id arrives.
+    /// Reads responses until the one with this id arrives. Two responses can come in either order,
+    /// so the others are kept for a later call.
     pub fn response(&mut self, id: u64) -> Value {
+        if let Some(found) = self.early.iter().position(|message| message["id"] == json!(id)) {
+            return self.early.remove(found);
+        }
         loop {
             let mut line = String::new();
             assert!(self.stdout.read_line(&mut line).unwrap() > 0, "cxc closed its output before answering request {id}");
@@ -90,6 +107,7 @@ impl Cxc {
             if message["id"] == json!(id) {
                 return message;
             }
+            self.early.push(message);
         }
     }
 
@@ -105,6 +123,30 @@ impl Cxc {
         );
         self.notify("notifications/initialized", Value::Null);
         result
+    }
+
+    /// Asks for the description of the server, which is the first request of Codex 0.177.4.
+    pub fn discover(&mut self) -> Value {
+        self.request("server/discover", json!({"_meta": modern_meta()}))
+    }
+
+    /// Tells cxc that a Codex session starts or ends, with `codex/connection/open` or `codex/connection/release`.
+    pub fn lease(&mut self, method: &str, lease: &str) -> Value {
+        self.request(method, json!({"_meta": modern_meta(), "leaseId": lease}))
+    }
+
+    /// Calls a tool for one of several Codex sessions, the way Codex 0.177.4 does in the 2026-07-28 form.
+    pub fn send_tool_as(&mut self, lease: &str, thread: &str, name: &str, arguments: Value) -> u64 {
+        let mut meta = modern_meta();
+        meta["codex/connectionLease"] = json!(lease);
+        meta["threadId"] = json!(thread);
+        meta["x-codex-turn-metadata"] = json!({"thread_id": thread});
+        self.send("tools/call", json!({"name": name, "arguments": arguments, "_meta": meta}))
+    }
+
+    pub fn tool_as(&mut self, lease: &str, thread: &str, name: &str, arguments: Value) -> (String, bool) {
+        let id = self.send_tool_as(lease, thread, name, arguments);
+        self.tool_result(id)
     }
 
     /// Calls a tool the way Codex does, with the thread id in `_meta`. Returns the text and the error flag.
@@ -248,6 +290,21 @@ pub fn cxc_record(home: &Path, pid: u32) -> Value {
     wait_for("the registry file of cxc", || serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok())
 }
 
+/// The registry files that the cxc process `pid` wrote in `home`, as file names and records, sorted by file name.
+pub fn cxc_records(home: &Path, pid: u32) -> Vec<(String, Value)> {
+    let mut records: Vec<(String, Value)> = std::fs::read_dir(home.join(".claude/sessions"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let record: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
+            (record["pid"] == json!(pid) && record["entrypoint"] == "cxc")
+                .then(|| (entry.file_name().to_string_lossy().into_owned(), record))
+        })
+        .collect();
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    records
+}
+
 /// The socket that the cxc process `pid` listens on.
 pub fn cxc_socket(home: &Path, pid: u32) -> PathBuf {
     PathBuf::from(cxc_record(home, pid)["messagingSocketPath"].as_str().unwrap())
@@ -282,7 +339,8 @@ impl FakeCodex {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&runs).unwrap();
         let program = bin.join("codex");
-        // cxc runs one `codex` at a time, so the count of files is a safe sequence number.
+        // One session of cxc runs one `codex` at a time, and a test with two sessions waits for each run,
+        // so the count of files is a safe sequence number.
         let script = format!(
             "#!/bin/sh\ndir='{}'\nfile=\"$dir/$(printf '%04d' \"$(ls \"$dir\" | wc -l)\")\"\n\
              for arg in \"$@\"; do printf '%s\\000' \"$arg\"; done > \"$file.tmp\"\nmv \"$file.tmp\" \"$file\"\n{ending}\n",

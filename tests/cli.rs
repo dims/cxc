@@ -83,7 +83,7 @@ fn doctor_passes_when_both_sides_are_there() {
     assert!(lines[2].starts_with("note  No Codex session is reachable yet."), "{out}");
     assert_eq!(lines[3], "ok    Found codex-cli 9.9.9.");
     assert!(lines[4].starts_with("ok    `codex queue` is there."), "{out}");
-    assert_eq!(lines[5], format!("ok    Codex starts `{CXC} mcp` with every new session."));
+    assert_eq!(lines[5], format!("ok    Codex starts `{CXC} mcp` for its new sessions."));
     assert_eq!(lines.len(), 6, "{out}");
 
     let trusting = entry.replace("\"args\":[\"mcp\"]", "\"args\":[\"mcp\"],\"env\":{\"CXC_TRUST_SESSIONS\":\"1\"}");

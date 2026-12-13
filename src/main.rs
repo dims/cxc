@@ -61,7 +61,7 @@ fn setup(trust: bool) -> i32 {
     args.extend(["--", exe, "mcp"]);
     let code = codex(&args);
     if code == 0 {
-        say("\nCodex now starts cxc with every new session, and the session has the tools session_list and session_send.\n\
+        say("\nCodex now starts cxc for its new sessions, and each session has the tools session_list and session_send.\n\
              Try it in Codex: \"List the other sessions.\"\n\
              Other sessions see a Codex session after it has used one of the two tools.\n\
              Run `cxc doctor` to check both sides.");

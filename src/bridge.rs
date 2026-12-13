@@ -6,6 +6,7 @@ use crate::codex;
 use crate::inbox::{Event, Inbox, Item, Message, Report};
 use crate::mcp::Call;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,11 +16,13 @@ pub const MAX_WAIT_SECONDS: u64 = 240;
 pub const MAX_MESSAGE_BYTES: usize = 100_000;
 /// Claude Code reports a hold or a refusal at once. Without a report in this time, cxc calls the message sent.
 const REPORT_WAIT: Duration = Duration::from_millis(1500);
-/// Lines that Claude sends one after the other become one turn in Codex.
+/// Lines that another session sends one after the other become one turn in Codex.
 const BATCH_DELAY: Duration = Duration::from_millis(300);
 /// `cxc setup --trust-sessions` sets this to 1 in the entry of Codex. The user then lets Codex act on a message
-/// from a Claude Code session without asking first.
+/// from a Claude Code or Codex session without asking first.
 pub const TRUST_ENV: &str = "CXC_TRUST_SESSIONS";
+/// Where a tool call names its Codex session, when Codex serves several sessions with one cxc process.
+const LEASE_META_KEY: &str = "codex/connectionLease";
 
 fn trusts_sessions() -> bool {
     std::env::var_os(TRUST_ENV).is_some_and(|value| value == "1")
@@ -31,10 +34,27 @@ struct Link {
     closed: bool,
 }
 
+#[derive(Default)]
+struct Chats {
+    /// By the lease id that Codex gave the session. A session without a lease has the empty id.
+    open: HashMap<String, Arc<Chat>>,
+    /// The leases that Codex released. A call that comes late must not register its session again.
+    released: HashSet<String>,
+    closed: bool,
+}
+
+/// The Codex sessions that this process serves. With MCP 2026-07-28, Codex serves all its sessions
+/// in one folder with one cxc process. With the older protocol each session has its own process.
 pub struct Bridge {
+    chats: Mutex<Chats>,
+}
+
+/// One Codex session: its registration with Claude Code, its thread, and what it has not seen yet.
+#[derive(Default)]
+struct Chat {
     inbox: Arc<Inbox>,
     link: Mutex<Link>,
-    /// The Codex thread of the last tool call. One cxc process serves one Codex session.
+    /// The Codex thread of the last tool call of this session.
     thread: Arc<Mutex<Option<String>>>,
 }
 
@@ -50,7 +70,7 @@ impl Drop for Sending<'_> {
 impl Bridge {
     pub fn new() -> Bridge {
         claude::remove_on_signal();
-        Bridge { inbox: Arc::default(), link: Mutex::default(), thread: Arc::default() }
+        Bridge { chats: Mutex::default() }
     }
 
     pub fn instructions() -> String {
@@ -122,6 +142,53 @@ impl Bridge {
     }
 
     pub fn call(&self, name: &str, args: &Value, meta: &Value, call: &Call) -> Result<String, String> {
+        self.chat(meta[LEASE_META_KEY].as_str().unwrap_or("")).call(name, args, meta, call)
+    }
+
+    fn chat(&self, lease: &str) -> Arc<Chat> {
+        let mut chats = self.chats.lock().unwrap();
+        if let Some(chat) = chats.open.get(lease) {
+            return chat.clone();
+        }
+        let chat = Arc::new(Chat::default());
+        if chats.closed || chats.released.contains(lease) {
+            chat.shutdown();
+        } else {
+            chats.open.insert(lease.to_string(), chat.clone());
+        }
+        chat
+    }
+
+    /// Codex ended the session with this lease, and the other sessions of this process go on.
+    pub fn release(&self, lease: &str) {
+        let chat = {
+            let mut chats = self.chats.lock().unwrap();
+            chats.released.insert(lease.to_string());
+            chats.open.remove(lease)
+        };
+        if let Some(chat) = chat {
+            chat.shutdown();
+        }
+    }
+
+    /// Wakes calls that are waiting, so that a cancelled call notices its flag.
+    pub fn wake(&self) {
+        for chat in self.chats.lock().unwrap().open.values() {
+            chat.inbox.wake();
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let mut chats = self.chats.lock().unwrap();
+        chats.closed = true;
+        for (_, chat) in chats.open.drain() {
+            chat.shutdown();
+        }
+    }
+}
+
+impl Chat {
+    fn call(&self, name: &str, args: &Value, meta: &Value, call: &Call) -> Result<String, String> {
         if let Some(thread) = codex::thread_id(meta) {
             *self.thread.lock().unwrap() = Some(thread);
         }
@@ -148,12 +215,7 @@ impl Bridge {
         }
     }
 
-    /// Wakes calls that are waiting, so that a cancelled call notices its flag.
-    pub fn wake(&self) {
-        self.inbox.wake();
-    }
-
-    pub fn shutdown(&self) {
+    fn shutdown(&self) {
         let mut link = self.link.lock().unwrap();
         link.closed = true;
         self.inbox.close();
@@ -162,13 +224,13 @@ impl Bridge {
         }
     }
 
-    /// Makes this process a peer of the Claude Code sessions, the first time a tool is called.
-    /// Not at startup, because a peer that Claude can see has to be able to hand messages to Codex.
-    /// Registers this session with Claude Code at the first call. `work` names the session, at any call.
+    /// Registers this session with Claude Code at the first tool call. Not earlier, because a session
+    /// that Claude can see has to be able to hand messages to Codex, and Codex names the thread only with
+    /// a tool call. `work` names the session, at any call.
     fn connect(&self, work: Option<&str>) -> Result<Arc<Peer>, String> {
         let mut link = self.link.lock().unwrap();
         if link.closed {
-            return Err("cxc is shutting down".into());
+            return Err("Codex has ended this session".into());
         }
         if let Some(peer) = &link.peer {
             if let Some(work) = work {
@@ -209,16 +271,24 @@ impl Bridge {
         Ok(peer)
     }
 
+    /// The live sessions without this one.
+    fn others(&self) -> Vec<Session> {
+        let own = self.link.lock().unwrap().peer.as_ref().map(|peer| peer.socket.clone());
+        let mut live = claude::sessions();
+        live.retain(|session| Some(&session.socket) != own.as_ref());
+        live
+    }
+
     fn list(&self, args: &Value) -> Result<String, String> {
         let work = args["name"].as_str().map(str::trim).filter(|work| !work.is_empty());
-        let live = claude::sessions();
-        if !live.iter().any(Session::known) {
+        if !self.others().iter().any(Session::known) {
             return Ok("No other Claude Code or Codex session is running on this computer. \
                        Start a Claude Code session, then call session_list again."
                 .into());
         }
         let peer =
             self.connect(work).map_err(|e| format!("Cannot make this Codex session reachable for other sessions: {e}."))?;
+        let live = self.others();
         let mut out = format!(
             "This Codex session is \"{}\". Other sessions reach it under that name, Claude Code with SendMessage and Codex with session_send.",
             peer.name()
@@ -265,7 +335,7 @@ impl Bridge {
             }
         };
         let peer = self.connect(None).map_err(|e| format!("Cannot send: {e}."))?;
-        let live = claude::sessions();
+        let live = self.others();
         let session = claude::resolve(to, &live)?;
         let label = label(session);
         let reply_from = (wait > 0.0).then(|| claude::address(&session.socket));
@@ -315,6 +385,7 @@ impl Bridge {
                 }
                 Event::TimedOut => break,
                 Event::Cancelled => return Err("The call was cancelled.".into()),
+                Event::Closed => return Err("This Codex session has ended.".into()),
             }
         }
         Ok(match reply_from {
@@ -347,7 +418,7 @@ fn target(session: &Session, live: &[Session]) -> String {
     }
 }
 
-/// The text Codex reads for messages from Claude. It says who sent each one, because Codex shows it as input.
+/// The text Codex reads for messages from other sessions. It says who sent each one, because Codex shows it as input.
 fn render(items: &[Item], live: &[Session], trust: bool) -> String {
     let blocks: Vec<String> = items
         .iter()
@@ -425,7 +496,7 @@ mod tests {
 
     #[test]
     fn render_does_not_call_an_unknown_sender_a_claude_session() {
-        // The waiver covers known Claude Code sessions only, so this text is the same with and without it.
+        // The waiver covers known sessions only, so this text is the same with and without it.
         let text = render(&[message("uds:/s/9.sock", "hello"), Item::Notice("late report".into())], &[], true);
         assert_eq!(
             text,

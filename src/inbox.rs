@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What cxc has received from Claude Code and has not yet handed to Codex.
+//! What cxc has received from other sessions and has not yet handed to its Codex session.
 //!
-//! A message from Claude leaves by one of three ways. A `session_send` call that waits for a reply from
+//! A message leaves by one of three ways. A `session_send` call that waits for a reply from
 //! that session takes it. Otherwise the push thread takes it and starts a turn in Codex. If that fails,
 //! the message stays here and goes out with the result of the next tool call.
 
@@ -39,6 +39,8 @@ pub enum Event {
     Reply(Vec<Message>),
     TimedOut,
     Cancelled,
+    /// The Codex session has ended.
+    Closed,
 }
 
 struct Sent {
@@ -123,6 +125,9 @@ impl Inbox {
             // First, so that a cancelled call does not take a reply that nobody would then read.
             if call.is_cancelled() {
                 return Event::Cancelled;
+            }
+            if state.closed {
+                return Event::Closed;
             }
             let Some(sent) = state.sent.iter_mut().find(|sent| sent.msg_id == msg_id) else { return Event::TimedOut };
             if let Some(report) = sent.report.take() {
@@ -273,6 +278,25 @@ mod tests {
         assert!(matches!(inbox.wait("m1", start + Duration::from_millis(50), &Call::default()), Event::TimedOut));
         assert!(start.elapsed() >= Duration::from_millis(50));
         assert!(matches!(inbox.wait("m1", start + Duration::from_secs(60), &cancelled()), Event::Cancelled));
+    }
+
+    #[test]
+    fn a_wait_ends_when_the_session_ends() {
+        let inbox = Arc::new(Inbox::default());
+        inbox.begin("m1", "\"frontend\"", Some(A));
+        let waiter = {
+            let inbox = inbox.clone();
+            std::thread::spawn(move || {
+                matches!(inbox.wait("m1", Instant::now() + Duration::from_secs(60), &Call::default()), Event::Closed)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let closed_at = Instant::now();
+        inbox.close();
+        assert!(waiter.join().unwrap());
+        assert!(closed_at.elapsed() < Duration::from_secs(10));
+        // A wait that starts after the end returns at once.
+        assert!(matches!(inbox.wait("m1", Instant::now() + Duration::from_secs(60), &Call::default()), Event::Closed));
     }
 
     #[test]

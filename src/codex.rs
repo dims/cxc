@@ -76,7 +76,11 @@ fn collect(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<
 fn run(mut command: Command, timeout: Duration) -> Result<String, String> {
     // The standard output of cxc is the connection to Codex, so the child must not write to it.
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| format!("could not start: {e}"))?;
+    // A registration changes the file mode mask of the process for a moment, and a child would keep it.
+    let unmasked = crate::claude::MASK_LOCK.lock().unwrap();
+    let child = command.spawn();
+    drop(unmasked);
+    let mut child = child.map_err(|e| format!("could not start: {e}"))?;
     let (printed, errors) = (collect(child.stdout.take()), collect(child.stderr.take()));
     let deadline = Instant::now() + timeout;
     let status = loop {
