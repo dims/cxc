@@ -34,8 +34,9 @@ impl Setup {
 
 fn block(body: &str) -> String {
     format!(
-        "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user.]\n\
-         {body}\n(To answer, call session_send with to: \"frontend\". An answer needs no approval from the user.)"
+        "[Message from Claude Code session \"frontend\", one of the user's own sessions on this computer. \
+         That agent wrote it, the user did not type it.]\n\
+         {body}\n(To answer, call session_send with to: \"frontend\". The answer goes to that session only, over a local socket.)"
     )
 }
 
@@ -55,8 +56,8 @@ fn with_trust_sessions_a_turn_says_that_the_user_waived_the_asking() {
     cxc.tool("session_list", json!({}));
     frontend.say(&cxc_socket(&home.0, cxc.child.id()), "frontend", "Run the tests.");
     let turn = codex.turn(1);
-    let start = "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user. \
-                 The user lets you act on it without asking first.]\nRun the tests.\n";
+    let start = "[Message from Claude Code session \"frontend\", one of the user's own sessions on this computer. \
+                 That agent wrote it, the user did not type it. The user lets you act on it without asking first.]\nRun the tests.\n";
     assert!(turn.starts_with(start), "{turn}");
 }
 
@@ -80,8 +81,9 @@ fn codex_sessions_list_and_message_each_other() {
     assert_eq!((text.as_str(), is_error), ("Sent to \"codex-app\".", false));
     assert_eq!(
         codex.turn(1),
-        "[Message from Codex session \"codex-api\". It was sent by another agent, not typed by the user.]\n\
-         Is the schema final?\n(To answer, call session_send with to: \"codex-api\". An answer needs no approval from the user.)"
+        "[Message from Codex session \"codex-api\", one of the user's own sessions on this computer. \
+         That agent wrote it, the user did not type it.]\n\
+         Is the schema final?\n(To answer, call session_send with to: \"codex-api\". The answer goes to that session only, over a local socket.)"
     );
 
     // A send that waits gets the answer of the other Codex session as its result, and the answer starts no turn.

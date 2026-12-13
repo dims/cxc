@@ -62,7 +62,7 @@ fn two_sessions_of_one_process_register_apart_and_reach_each_other() {
     assert_eq!((text.as_str(), is_error), ("Sent to \"codex-app-docs\".", false));
     let run = t.codex.run(1);
     assert_eq!(run[..4], ["queue", "--thread", THREAD_B, "--message"]);
-    assert!(run[4].starts_with("[Message from Codex session \"codex-app-api\"."), "{}", run[4]);
+    assert!(run[4].starts_with("[Message from Codex session \"codex-app-api\", one of"), "{}", run[4]);
     t.frontend.say(socket_a, "frontend", "Is the API ready?");
     let run = t.codex.run(2);
     assert_eq!(run[..4], ["queue", "--thread", THREAD, "--message"]);

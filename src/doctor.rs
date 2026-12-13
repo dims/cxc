@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `cxc doctor`: checks of what cxc depends on. Each failed check says what to do about it.
 
-use crate::{bridge, claude, codex, MCP_NAME};
+use crate::{agents, bridge, claude, codex, MCP_NAME};
 use serde_json::Value;
 use std::os::unix::net::UnixStream;
 
@@ -127,12 +127,38 @@ fn codex_side(report: &mut Report) {
         report.fail(&format!("Codex starts cxc as `{command}`, and that does not work. Run `cxc setup` again."));
     } else {
         report.ok(&format!("Codex starts `{command} mcp` for its new sessions."));
-        if entry["transport"]["env"][bridge::TRUST_ENV] == "1" {
+        let trust = entry["transport"]["env"][bridge::TRUST_ENV] == "1";
+        if trust {
             report.note("Codex is told to act on messages from other sessions without asking you first. Run `cxc setup` to turn that off.");
         }
+        instruction_file(report, trust);
         let this = std::env::current_exe().and_then(|exe| exe.canonicalize()).ok();
         if this.as_deref() != std::path::Path::new(command).canonicalize().ok().as_deref() {
             report.note("That is another copy of cxc than the one that runs this check. Run `cxc setup` with the copy you want Codex to use.");
         }
+    }
+}
+
+/// The block of `cxc setup --agents-md`. Without it, GPT-6.3-Astra kept some answers in its own window.
+fn instruction_file(report: &mut Report, trust: bool) {
+    let Some(path) = agents::path() else { return };
+    let file = path.display();
+    match agents::found(&path) {
+        Err(e) => report.fail(&format!("{e}. Then run `cxc setup --agents-md`.")),
+        Ok(agents::Found::Nothing) => report.note(&format!(
+            "{file} holds no permission from you for Codex to answer other sessions. Most answers arrive without it. \
+             If Codex writes an answer in its own window and does not send it, run `cxc setup --agents-md`."
+        )),
+        Ok(_) if agents::shadowed(&path) => report.fail(&format!(
+            "Codex reads AGENTS.override.md in the same folder in place of {file}, so the lines of cxc in it have no effect. \
+             Copy them into that file, or remove that file."
+        )),
+        Ok(agents::Found::Block { trust: in_block }) if in_block == trust => {
+            report.ok(&format!("{file} holds your permission for Codex to answer other sessions."))
+        }
+        Ok(_) => report.note(&format!(
+            "The lines of cxc in {file} do not fit this version of cxc or the entry in Codex. Run `cxc setup` again{}.",
+            if trust { " with `--trust-sessions`" } else { "" }
+        )),
     }
 }

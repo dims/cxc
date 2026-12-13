@@ -209,8 +209,9 @@ fn only_message_lines_reach_codex() {
 
     assert_eq!(
         codex.turn(1),
-        "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user.]\n\
-         The build is green.\nShip it?\n(To answer, call session_send with to: \"frontend\". An answer needs no approval from the user.)"
+        "[Message from Claude Code session \"frontend\", one of the user's own sessions on this computer. \
+         That agent wrote it, the user did not type it.]\n\
+         The build is green.\nShip it?\n(To answer, call session_send with to: \"frontend\". The answer goes to that session only, over a local socket.)"
     );
     // The message started a turn, so it is not repeated in a tool result.
     let (text, _) = cxc.tool("session_list", json!({}));
