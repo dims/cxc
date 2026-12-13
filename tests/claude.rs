@@ -297,6 +297,34 @@ fn a_second_session_in_the_same_folder_gets_another_name() {
 }
 
 #[test]
+fn list_names_the_session_after_its_work() {
+    let home = TempDir::new();
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut cxc = start(&home);
+    let (text, _) = cxc.tool("claude_list", json!({"name": "Scheduler flake"}));
+    assert!(text.starts_with("This Codex session is \"codex-my-app-scheduler-flake\"."), "{text}");
+    let record = cxc_record(&home.0, cxc.child.id());
+    assert_eq!(record["name"], "codex-my-app-scheduler-flake");
+
+    // A call without a name keeps the name. A call with other words changes it, and the socket stays.
+    let (text, _) = cxc.tool("claude_list", json!({}));
+    assert!(text.starts_with("This Codex session is \"codex-my-app-scheduler-flake\"."), "{text}");
+    let (text, _) = cxc.tool("claude_list", json!({"name": "api docs"}));
+    assert!(text.starts_with("This Codex session is \"codex-my-app-api-docs\"."), "{text}");
+    let renamed = cxc_record(&home.0, cxc.child.id());
+    assert_eq!(renamed["name"], "codex-my-app-api-docs");
+    assert_eq!(renamed["messagingSocketPath"], record["messagingSocketPath"]);
+    assert_eq!(renamed["startedAt"], record["startedAt"]);
+
+    // A second session with the same words gets a number, and keeps it when it passes the words again.
+    let mut second = start(&home);
+    let (text, _) = second.tool("claude_list", json!({"name": "API docs"}));
+    assert!(text.starts_with("This Codex session is \"codex-my-app-api-docs-2\"."), "{text}");
+    let (text, _) = second.tool("claude_list", json!({"name": "API docs"}));
+    assert!(text.starts_with("This Codex session is \"codex-my-app-api-docs-2\"."), "{text}");
+}
+
+#[test]
 fn a_socket_folder_that_others_can_enter_is_refused() {
     let home = TempDir::new();
     let _frontend = FakeClaude::start(&home.0, 1, "frontend");

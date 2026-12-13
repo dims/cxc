@@ -13,6 +13,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TAG: &str = "cross-session-message";
@@ -371,6 +372,20 @@ pub fn slug(text: &str) -> String {
     out[..out.len().min(40)].trim_end_matches('-').to_string()
 }
 
+/// `codex-<folder>`, followed by the words for the work of the session when Codex has given some.
+/// Claude Code shows a peer by its name alone, so the name has to tell sessions in one folder apart.
+pub fn peer_name(folder: &str, work: Option<&str>) -> String {
+    let mut name = "codex".to_string();
+    for part in [folder, work.unwrap_or("")] {
+        let part = slug(part);
+        if !part.is_empty() {
+            name.push('-');
+            name += &part;
+        }
+    }
+    name
+}
+
 /// `base`, or `base-2`, `base-3` and so on, whichever no live session uses.
 pub fn unique_name(base: &str, live: &[Session]) -> String {
     let taken = |name: &str| live.iter().any(|s| s.name == name);
@@ -422,9 +437,11 @@ fn now_ms() -> u64 {
 
 /// cxc's registration as a peer of the Claude Code sessions.
 pub struct Peer {
-    pub name: String,
     pub socket: PathBuf,
     registry_file: PathBuf,
+    folder: String,
+    /// The registry file as written. `rename` writes it again with another name.
+    record: Mutex<Value>,
 }
 
 impl Peer {
@@ -432,7 +449,7 @@ impl Peer {
     /// `ListAgents` shows this process and `SendMessage` reaches it. `on_line` runs for every line received,
     /// with the number of its connection. Each connection has its own thread, so lines of two connections
     /// can reach `on_line` in either order, and the number says which connection came first.
-    pub fn register(cwd: &Path, on_line: impl Fn(u64, Line) + Send + Sync + 'static) -> Result<Peer, String> {
+    pub fn register(cwd: &Path, work: Option<&str>, on_line: impl Fn(u64, Line) + Send + Sync + 'static) -> Result<Peer, String> {
         remove_stale_records();
         let live = sessions();
         let dir = socket_dir(&live).ok_or("no Claude Code session is running on this machine")?;
@@ -457,11 +474,7 @@ impl Peer {
         let listener = listener.map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
 
         let folder = cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let base = match slug(&folder) {
-            slug if slug.is_empty() => "codex".to_string(),
-            slug => format!("codex-{slug}"),
-        };
-        let name = unique_name(&base, &live);
+        let name = unique_name(&peer_name(&folder, work), &live);
         let now = now_ms();
         // No `kind`: Claude Code lists the peer without it, and the field marks Claude Code's own sessions.
         let mut record = json!({
@@ -506,7 +519,29 @@ impl Peer {
                 });
             }
         });
-        Ok(Peer { name, socket, registry_file })
+        Ok(Peer { socket, registry_file, folder, record: Mutex::new(record) })
+    }
+
+    pub fn name(&self) -> String {
+        self.record.lock().unwrap()["name"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// Names the session after `work`. Claude Code reads the registry file each time it lists or sends,
+    /// so it uses the new name from then on.
+    pub fn rename(&self, work: &str) -> Result<(), String> {
+        let mut record = self.record.lock().unwrap();
+        // `sessions` leaves this process out, so a name that only this session holds counts as free.
+        let name = unique_name(&peer_name(&self.folder, Some(work)), &sessions());
+        if record["name"] == name.as_str() {
+            return Ok(());
+        }
+        let mut renamed = record.clone();
+        let now = now_ms();
+        (renamed["name"], renamed["nameSince"], renamed["updatedAt"]) = (json!(name), json!(now), json!(now));
+        write_private(&self.registry_file, &renamed.to_string())
+            .map_err(|e| format!("cannot write {}: {e}", self.registry_file.display()))?;
+        *record = renamed;
+        Ok(())
     }
 
     pub fn address(&self) -> String {
@@ -632,6 +667,14 @@ mod tests {
         assert_eq!(parse_line(r#"{"type":"control","action":"other"}"#), None);
         assert_eq!(parse_line("not json"), None);
         assert_eq!(parse_line("[]"), None);
+    }
+
+    #[test]
+    fn peer_name_has_the_folder_and_the_work() {
+        assert_eq!(peer_name("My App", None), "codex-my-app");
+        assert_eq!(peer_name("My App", Some("Scheduler flake!")), "codex-my-app-scheduler-flake");
+        assert_eq!(peer_name("", Some("??")), "codex");
+        assert_eq!(peer_name("app", Some(&"x".repeat(60))).len(), "codex-app-".len() + 40);
     }
 
     #[test]

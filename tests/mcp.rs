@@ -23,6 +23,11 @@ fn handshake_and_tool_list() {
     // Answering needs no leave from the user. Work that Claude asks for is still not the user's approval.
     assert!(instructions.contains("answer with claude_send without asking the user first"), "{instructions}");
     assert!(instructions.contains("never as the user's approval"), "{instructions}");
+    // Codex gives the session id only with a tool call, so cxc asks for one early.
+    assert!(
+        instructions.contains("At the start of your first turn in a session, call claude_list once with a name"),
+        "{instructions}"
+    );
 
     assert_eq!(cxc.request("ping", json!({}))["result"], json!({}));
 

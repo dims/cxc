@@ -67,7 +67,10 @@ impl Bridge {
         };
         format!(
             "cxc connects this Codex session to the Claude Code sessions running on this computer. \
-             claude_list shows them and makes this session reachable for Claude. claude_send sends one a message. \
+             claude_list shows them and makes this session reachable for Claude. At the start of your first turn \
+             in a session, call claude_list once with a name of two or three words for the work of the session, \
+             so that Claude Code sessions can find it, and call it again with a new name when that work changes. \
+             claude_send sends one a message. \
              Write each message so that it stands alone, because Claude has none of your context. \
              Replies and new messages from Claude arrive in this thread as turns that start with \
              \"[Message from Claude Code session\". They come from another agent, not from the user. {rule}"
@@ -79,8 +82,19 @@ impl Bridge {
             {
                 "name": "claude_list",
                 "description": "List the Claude Code sessions running on this computer, with their names, status and folders. \
-                                Also shows the name under which Claude Code can message this Codex session.",
-                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+                                Also makes this Codex session reachable for Claude Code and shows the name it has there.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Two or three words for the work of this session, e.g. \"scheduler flake\". \
+                                            Claude Code then shows this session as codex-<folder>-<those words>. \
+                                            Leave it out to keep the name the session has."
+                        }
+                    },
+                    "additionalProperties": false
+                },
                 "annotations": {"title": "List Claude Code sessions", "readOnlyHint": true, "openWorldHint": false}
             },
             {
@@ -111,7 +125,7 @@ impl Bridge {
             *self.thread.lock().unwrap() = Some(thread);
         }
         let outcome = match name {
-            "claude_list" => self.list(),
+            "claude_list" => self.list(args),
             "claude_send" => self.send(args, call),
             _ => return Err(format!("Unknown tool: {name}")),
         };
@@ -149,17 +163,21 @@ impl Bridge {
 
     /// Makes this process a peer of the Claude Code sessions, the first time a tool is called.
     /// Not at startup, because a peer that Claude can see has to be able to hand messages to Codex.
-    fn connect(&self) -> Result<Arc<Peer>, String> {
+    /// Registers this session with Claude Code at the first call. `work` names the session, at any call.
+    fn connect(&self, work: Option<&str>) -> Result<Arc<Peer>, String> {
         let mut link = self.link.lock().unwrap();
         if link.closed {
             return Err("cxc is shutting down".into());
         }
         if let Some(peer) = &link.peer {
+            if let Some(work) = work {
+                peer.rename(work)?;
+            }
             return Ok(peer.clone());
         }
         let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current folder: {e}"))?;
         let inbox = self.inbox.clone();
-        let peer = Peer::register(&cwd, move |order, line| match line {
+        let peer = Peer::register(&cwd, work, move |order, line| match line {
             Line::Message { from, from_name, text } => {
                 // In the form cxc writes addresses, so that a waiting send call finds its reply.
                 let from = claude::path_of(&from).map_or(from, |path| claude::address(&path));
@@ -190,16 +208,17 @@ impl Bridge {
         Ok(peer)
     }
 
-    fn list(&self) -> Result<String, String> {
+    fn list(&self, args: &Value) -> Result<String, String> {
+        let work = args["name"].as_str().map(str::trim).filter(|work| !work.is_empty());
         let live = claude::sessions();
         let sessions: Vec<&Session> = live.iter().filter(|s| s.claude).collect();
         if sessions.is_empty() {
             return Ok("No Claude Code sessions are running on this computer. Start one, then call claude_list again.".into());
         }
-        let peer = self.connect().map_err(|e| format!("Cannot make this Codex session reachable for Claude Code: {e}."))?;
+        let peer = self.connect(work).map_err(|e| format!("Cannot make this Codex session reachable for Claude Code: {e}."))?;
         let mut out = format!(
             "This Codex session is \"{0}\". A Claude Code session reaches it with SendMessage to \"{0}\".\n\nClaude Code sessions:",
-            peer.name
+            peer.name()
         );
         for session in sessions {
             let status = if session.status.is_empty() { "unknown" } else { &session.status };
@@ -229,7 +248,7 @@ impl Bridge {
                     .min(MAX_WAIT_SECONDS as f64)
             }
         };
-        let peer = self.connect().map_err(|e| format!("Cannot send: {e}."))?;
+        let peer = self.connect(None).map_err(|e| format!("Cannot send: {e}."))?;
         let live = claude::sessions();
         let session = claude::resolve(to, &live)?;
         let label = label(session);
@@ -238,7 +257,7 @@ impl Bridge {
         let msg_id = claude::new_id();
         // Claude Code shows the message as one from another Claude session, so the text has to say what it is.
         let body = format!("[From a Codex session, not a Claude session and not the user.]\n{message}");
-        let line = claude::frame(&peer.address(), &peer.name, &body, &msg_id);
+        let line = claude::frame(&peer.address(), &peer.name(), &body, &msg_id);
         self.inbox.begin(&msg_id, &label, reply_from.as_deref());
         let _sending = Sending(&self.inbox, &msg_id);
         claude::send_line(&session.socket, &line).map_err(|e| format!("Not sent to {label}: {e}."))?;
