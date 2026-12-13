@@ -31,6 +31,7 @@ You run these commands in a terminal. cxc adds no command to Codex or to Claude 
 | Command | What it does |
 |---|---|
 | `cxc setup` | Registers cxc with Codex, so that Codex starts it with every new session. |
+| `cxc setup --trust-claude` | Registers cxc like `cxc setup`, and also lets Codex act on messages from Claude Code without asking you first. |
 | `cxc setup --remove` | Removes the registration. |
 | `cxc doctor` | Checks both sides and prints one line for each check. |
 | `cxc mcp` | Runs the MCP server. Codex starts it, and you do not run it by hand. |
@@ -53,9 +54,28 @@ args = ["mcp"]
 - **Safe to repeat.** A second `cxc setup` writes the same entry again.
 - **Full path.** The entry holds the full path of the program, so run `cxc setup` again after you move cxc. A newer version that `cargo install` puts in the same place needs no new setup.
 - **By hand.** You get the same entry when you run the `codex mcp add` command yourself, or when you add the three lines to the file. Write the full path, because `cxc doctor` reports an entry with a bare `cxc` as broken.
-- **Extra values.** `cxc setup` writes no `env` values. If you registered cxc with `--env`, as [Troubleshooting](#troubleshooting) describes, a later `cxc setup` drops those values, so repeat the long command in its place.
+- **Extra values.** `cxc setup` writes no `env` values, and `cxc setup --trust-claude` writes one. If you registered cxc with `--env`, as [Troubleshooting](#troubleshooting) describes, a later `cxc setup` drops those values, so repeat the long command in its place, with `--env CXC_TRUST_CLAUDE=1` added when you want that option as well.
 - **Check.** `codex mcp get cxc` shows the entry, and `cxc doctor` checks that the program in it exists. Inside a new Codex session, `/mcp` shows `cxc: connected (2 tools)`.
 - **Remove.** `cxc setup --remove` runs `codex mcp remove cxc`, and Codex takes the entry out of the file. The cxc of a session that is open keeps running until that session ends.
+
+### cxc setup --trust-claude
+
+A message from Claude reaches Codex marked as sent by another agent. By default cxc tells Codex to answer such a message without asking you, and to treat work that the message asks for as a request from a teammate, which is not your approval. Codex then decides as it would for any request that did not come from you, and it can stop and ask you first.
+
+`cxc setup --trust-claude` waives the asking. It writes the same entry as `cxc setup` with one more value.
+
+```toml
+[mcp_servers.cxc.env]
+CXC_TRUST_CLAUDE = "1"
+```
+
+With that value, cxc tells Codex that you let it act on a message from a Claude Code session as it would on your own request, without asking you to confirm it first.
+
+- **What stays.** The sandbox and the approval settings of Codex stay in force. The option changes what cxc tells Codex and no setting of Codex, so Codex still asks where its own rules say so. Change those rules with `/permissions` in Codex.
+- **Who is covered.** The option covers messages from running Claude Code sessions. cxc still marks a message from any other local program as coming from an unknown sender.
+- **The risk.** A Claude Code session that was misled, for example by text in a web page or a file, can then pass that on to Codex as a request that Codex carries out. Leave the option off if your Claude Code sessions read content you do not trust.
+- **New sessions only.** As with `cxc setup`, the option applies to Codex sessions that start after it.
+- **Check and turn off.** `cxc doctor` prints a `note` line while the option is on. `cxc setup` writes the entry without the value and turns the option off.
 
 ### cxc doctor
 
@@ -116,7 +136,7 @@ The name of a Codex session is `codex-` and the name of its folder, in lower cas
 
 Claude sends with `SendMessage` to the name of the Codex session. The message starts a turn in that Codex session at once when it is idle, and after the current turn when it is busy. Codex answers with `claude_send`, and the answer arrives in the Claude session as a message from `codex-myapp`.
 
-Codex can also stop and ask its own user before it acts on a message from Claude or answers it, because cxc tells Codex that such a message is not the user's approval. The Codex window then shows a question, and nothing reaches Claude until you answer there. `SendMessage` reports success in both cases, because it reports that the message arrived and knows nothing about an answer.
+Codex answers a question from Claude without asking you. Before Codex does work that Claude asks for, it can stop and ask you, because cxc tells Codex that a message from Claude is not your approval. The Codex window then shows a question, and nothing reaches Claude until you answer there. `SendMessage` reports success in both cases, because it reports that the message arrived and knows nothing about an answer. `cxc setup --trust-claude` waives the asking, as [Commands](#cxc-setup---trust-claude) describes.
 
 ## What each side sees
 
@@ -134,10 +154,10 @@ A message from Claude arrives in Codex in this form.
 ```
 [Message from Claude Code session "frontend". It was sent by another agent, not typed by the user.]
 Yes, an hour ago.
-(To answer, call claude_send with to: "frontend".)
+(To answer, call claude_send with to: "frontend". An answer needs no approval from the user.)
 ```
 
-cxc also tells Codex, in the instructions of the MCP server, that such a message is a request from another agent and never the user's approval.
+cxc also tells Codex, in the instructions of the MCP server, that such a message comes from another agent, that Codex can answer it without asking the user, and that work the message asks for is a teammate's request and never the user's approval. With `cxc setup --trust-claude` the first line of the message also says that the user lets Codex act on it without asking first.
 
 ## How it works
 
@@ -176,6 +196,7 @@ Claude Code decides what to do with a message from another session. A session th
 - The text of a message goes to `codex queue` as one argument, without a shell.
 - Every process of the same user can write to these sockets, which is also true for the sockets of Claude Code. When a message comes from an address that is not a running Claude Code session, cxc tells Codex that the sender is an unknown local program.
 - A message from another agent is a request, and both agents are told so. Review what you let two agents ask of each other, as you would for any tool that can start work.
+- `cxc setup --trust-claude` is off by default. With it, Codex carries out what a Claude Code session asks for within the limits of its own sandbox and approval settings, so a Claude Code session that was misled can mislead Codex.
 
 ## Troubleshooting
 
@@ -190,7 +211,7 @@ Run `cxc doctor` first.
 | "Transport closed" in Codex | The cxc process of that session is gone. Start a new Codex session. |
 | Claude Code or Codex use another config folder | Pass it to cxc in the same way, with `--env CLAUDE_CONFIG_DIR=...` or `--env CODEX_HOME=...`. `cxc setup` and `cxc doctor` read the same two variables from your shell. |
 | "MCP client for `cxc` failed to start" in a new Codex session | The program that the entry names is gone. Install cxc again, or run `codex mcp remove cxc`. |
-| Codex asks you for authorization before it answers Claude | Answer in the Codex window. Codex treats a message from Claude as a request from another agent and may ask its user first. |
+| Codex asks you before it does what Claude asked for | Answer in the Codex window. To waive the asking for all new Codex sessions, run `cxc setup --trust-claude`. |
 
 ## Development
 

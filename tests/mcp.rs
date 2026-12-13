@@ -18,7 +18,11 @@ fn handshake_and_tool_list() {
     let init = cxc.initialize();
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["serverInfo"]["name"], "cxc");
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("not from the user"));
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("not from the user"), "{instructions}");
+    // Answering needs no leave from the user. Work that Claude asks for is still not the user's approval.
+    assert!(instructions.contains("answer with claude_send without asking the user first"), "{instructions}");
+    assert!(instructions.contains("never as the user's approval"), "{instructions}");
 
     assert_eq!(cxc.request("ping", json!({}))["result"], json!({}));
 

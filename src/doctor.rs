@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `cxc doctor`: checks of what cxc depends on. Each failed check says what to do about it.
 
-use crate::{claude, codex, MCP_NAME};
+use crate::{bridge, claude, codex, MCP_NAME};
 use serde_json::Value;
 use std::os::unix::net::UnixStream;
 
@@ -113,6 +113,9 @@ fn codex_side(report: &mut Report) {
         report.fail(&format!("Codex starts cxc as `{command}`, and that does not work. Run `cxc setup` again."));
     } else {
         report.ok(&format!("Codex starts `{command} mcp` with every new session."));
+        if entry["transport"]["env"][bridge::TRUST_ENV] == "1" {
+            report.note("Codex is told to act on messages from Claude Code sessions without asking you first. Run `cxc setup` to turn that off.");
+        }
         let this = std::env::current_exe().and_then(|exe| exe.canonicalize()).ok();
         if this.as_deref() != std::path::Path::new(command).canonicalize().ok().as_deref() {
             report.note("That is another copy of cxc than the one that runs this check. Run `cxc setup` with the copy you want Codex to use.");

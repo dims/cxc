@@ -12,10 +12,11 @@ use std::process::Command;
 const USAGE: &str = "cxc: messages between Claude Code and Codex sessions on one machine
 
 Usage:
-  cxc setup            register cxc with Codex (runs `codex mcp add`)
-  cxc setup --remove   remove that registration
-  cxc doctor           check that both sides can be reached
-  cxc mcp              run as an MCP server (Codex starts this)
+  cxc setup                 register cxc with Codex (runs `codex mcp add`)
+  cxc setup --trust-claude  the same, and Codex acts on messages from Claude Code without asking you first
+  cxc setup --remove        remove that registration
+  cxc doctor                check that both sides can be reached
+  cxc mcp                   run as an MCP server (Codex starts this)
   cxc --version
 ";
 
@@ -40,7 +41,7 @@ fn codex(args: &[&str]) -> i32 {
     }
 }
 
-fn setup() -> i32 {
+fn setup(trust: bool) -> i32 {
     let exe = match std::env::current_exe().and_then(|exe| exe.canonicalize()) {
         Ok(exe) => exe,
         Err(e) => {
@@ -52,12 +53,21 @@ fn setup() -> i32 {
         eprintln!("cxc: the path of this program is not valid UTF-8, so Codex cannot store it: {}", exe.display());
         return 1;
     };
-    let code = codex(&["mcp", "add", MCP_NAME, "--", exe, "mcp"]);
+    let trust_value = format!("{}=1", bridge::TRUST_ENV);
+    let mut args = vec!["mcp", "add", MCP_NAME];
+    if trust {
+        args.extend(["--env", &trust_value]);
+    }
+    args.extend(["--", exe, "mcp"]);
+    let code = codex(&args);
     if code == 0 {
         say("\nCodex now starts cxc with every new session, and the session has the tools claude_list and claude_send.\n\
              Try it in Codex: \"List the Claude Code sessions.\"\n\
              Claude Code sees a Codex session after that session has used one of the two tools.\n\
              Run `cxc doctor` to check both sides.");
+        if trust {
+            say("Codex is told to act on messages from Claude Code sessions without asking you first. Run `cxc setup` to turn that off.");
+        }
     }
     code
 }
@@ -67,7 +77,8 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = match args[..] {
         ["mcp"] => mcp::serve(),
-        ["setup"] => setup(),
+        ["setup"] => setup(false),
+        ["setup", "--trust-claude"] => setup(true),
         ["setup", "--remove"] => codex(&["mcp", "remove", MCP_NAME]),
         ["doctor"] => doctor::run(),
         ["--version" | "-V"] => {

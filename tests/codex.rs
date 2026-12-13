@@ -35,8 +35,27 @@ impl Setup {
 fn block(body: &str) -> String {
     format!(
         "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user.]\n\
-         {body}\n(To answer, call claude_send with to: \"frontend\".)"
+         {body}\n(To answer, call claude_send with to: \"frontend\". An answer needs no approval from the user.)"
     )
+}
+
+#[test]
+fn with_trust_claude_a_turn_says_that_the_user_waived_the_asking() {
+    let home = TempDir::new();
+    let frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let codex = FakeCodex::new(&home.0);
+    let trust = std::path::Path::new("1");
+    let mut cxc =
+        Cxc::start(&folder(&home.0, "app"), &[("HOME", &home.0), ("CXC_CODEX_BIN", &codex.program), ("CXC_TRUST_CLAUDE", trust)]);
+    let instructions = cxc.initialize()["result"]["instructions"].as_str().unwrap().to_string();
+    assert!(instructions.contains("without asking the user to confirm it first"), "{instructions}");
+    assert!(!instructions.contains("never as the user's approval"), "{instructions}");
+    cxc.tool("claude_list", json!({}));
+    frontend.say(&cxc_socket(&home.0, cxc.child.id()), "frontend", "Run the tests.");
+    let turn = codex.turn(1);
+    let start = "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user. \
+                 The user lets you act on it without asking first.]\nRun the tests.\n";
+    assert!(turn.starts_with(start), "{turn}");
 }
 
 #[test]
