@@ -152,3 +152,101 @@ pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// A stand-in for a Claude Code session: a registry file and a socket that records every line it gets.
+pub struct FakeClaude {
+    pub socket: PathBuf,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl FakeClaude {
+    /// Registers a session in `home`, which is the HOME that cxc runs with. `n` names its files.
+    /// The record carries the pid of the test process, because cxc lists live processes only.
+    pub fn start(home: &Path, n: u32, name: &str) -> FakeClaude {
+        use std::os::unix::fs::PermissionsExt;
+        let socks = home.join("socks");
+        std::fs::create_dir_all(&socks).unwrap();
+        std::fs::set_permissions(&socks, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = socks.join(format!("c{n}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                for line in BufReader::new(conn).lines().map_while(Result::ok) {
+                    seen.lock().unwrap().push(serde_json::from_str(&line).unwrap());
+                }
+            }
+        });
+        let sessions = home.join(".claude/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let record = json!({
+            "pid": std::process::id(), "sessionId": "5a8c7f8e-0000-4000-8000-000000000000", "cwd": format!("/work/{name}"),
+            "name": name, "kind": "interactive", "entrypoint": "cli", "peerProtocol": 1,
+            "messagingSocketPath": socket, "status": "idle",
+        });
+        std::fs::write(sessions.join(format!("{n}.json")), record.to_string()).unwrap();
+        FakeClaude { socket, lines }
+    }
+
+    pub fn address(&self) -> String {
+        format!("uds:{}", self.socket.display())
+    }
+
+    pub fn lines(&self) -> Vec<Value> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    /// Waits until this session has received `count` lines, and returns the last of them.
+    pub fn line(&self, count: usize) -> Value {
+        wait_for("a line at the fake Claude session", || {
+            let lines = self.lines.lock().unwrap();
+            (lines.len() >= count).then(|| lines[count - 1].clone())
+        })
+    }
+
+    /// Sends `body` to a cxc socket in the form Claude Code 2.1.346 writes.
+    pub fn say(&self, to: &Path, name: &str, body: &str) {
+        let from = self.address();
+        let content =
+            format!("<cross-session-message from=\"{from}\" from-name=\"{name}\" from-mode=\"prompting\">\n{body}\n</cross-session-message>");
+        let line = json!({
+            "msgV": 1, "msg_id": "0d6a3c1e-0000-4000-8000-000000000000", "type": "user",
+            "message": {"role": "user", "content": content}, "priority": "next", "from": from,
+        });
+        post(to, &line.to_string());
+    }
+
+    /// Sends a delivery report about `msg_id` to a cxc socket.
+    pub fn report(&self, to: &Path, msg_id: &str, status: &str, reason: &str) {
+        let line = json!({
+            "msgV": 1, "type": "control", "from": self.address(), "action": "peer_message_status",
+            "status": status, "reason": reason, "orig_msg_id": msg_id,
+        });
+        post(to, &line.to_string());
+    }
+}
+
+/// Writes one line to a socket and closes the connection.
+pub fn post(socket: &Path, line: &str) {
+    let mut conn = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    writeln!(conn, "{line}").unwrap();
+}
+
+/// The registry file that the cxc process `pid` wrote in `home`, once it is there.
+pub fn cxc_record(home: &Path, pid: u32) -> Value {
+    let file = home.join(format!(".claude/sessions/{pid}.json"));
+    wait_for("the registry file of cxc", || serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok())
+}
+
+/// The socket that the cxc process `pid` listens on.
+pub fn cxc_socket(home: &Path, pid: u32) -> PathBuf {
+    PathBuf::from(cxc_record(home, pid)["messagingSocketPath"].as_str().unwrap())
+}
+
+/// A folder named `name` inside `home`, for cxc to run in. cxc takes its own name from this folder.
+pub fn folder(home: &Path, name: &str) -> PathBuf {
+    let dir = home.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}

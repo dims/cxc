@@ -8,6 +8,7 @@ description = "Messages between Claude Code sessions and Codex CLI sessions on o
 repository = "https://github.com/dims/cxc"
 
 [dependencies]
+libc = "0.2"
 serde_json = "1"
 
 [profile.release]

@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The Claude Code side, against a stand-in session in a temporary HOME.
+
+mod common;
+
+use common::{cxc_record, cxc_socket, folder, post, wait_for, Cxc, FakeClaude, TempDir};
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+fn start(home: &TempDir) -> Cxc {
+    let mut cxc = Cxc::start(&folder(&home.0, "My App"), &[("HOME", &home.0)]);
+    cxc.initialize();
+    cxc
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn list_shows_the_sessions_and_registers_this_one() {
+    let home = TempDir::new();
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let _api = FakeClaude::start(&home.0, 2, "api server");
+    let mut cxc = start(&home);
+
+    let (text, is_error) = cxc.tool("claude_list", json!({}));
+    assert!(!is_error, "{text}");
+    assert_eq!(
+        text,
+        "This Codex session is \"codex-my-app\". A Claude Code session reaches it with SendMessage to \"codex-my-app\".\n\n\
+         Claude Code sessions:\n- to: \"api server\" (idle) /work/api server\n- to: \"frontend\" (idle) /work/frontend"
+    );
+
+    let pid = cxc.child.id();
+    let record = cxc_record(&home.0, pid);
+    assert_eq!(record["pid"], pid);
+    assert_eq!(record["name"], "codex-my-app");
+    assert_eq!(record["entrypoint"], "cxc");
+    assert_eq!(record["peerProtocol"], 1);
+    assert_eq!(record["status"], "idle");
+    assert_eq!(record["cwd"], home.0.join("My App").to_str().unwrap());
+    assert!(record["procStart"].is_string());
+    assert!(record.get("kind").is_none());
+    let socket = cxc_socket(&home.0, pid);
+    assert_eq!(socket, home.0.join(format!("socks/{pid}.sock")));
+    assert_eq!(mode(&socket), 0o600);
+    assert_eq!(mode(&home.0.join(format!(".claude/sessions/{pid}.json"))), 0o600);
+}
+
+#[test]
+fn list_without_claude_sessions_registers_nothing() {
+    let home = TempDir::new();
+    let mut cxc = start(&home);
+    let (text, is_error) = cxc.tool("claude_list", json!({}));
+    assert!(!is_error);
+    assert!(text.starts_with("No Claude Code sessions are running"), "{text}");
+    let (text, is_error) = cxc.tool("claude_send", json!({"to": "frontend", "message": "hi"}));
+    assert!(is_error);
+    assert!(text.contains("no Claude Code session is running"), "{text}");
+    assert!(!home.0.join(".claude/sessions").exists());
+}
+
+#[test]
+fn send_writes_one_line_in_claude_codes_format() {
+    let home = TempDir::new();
+    let frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut cxc = start(&home);
+
+    let (text, is_error) =
+        cxc.tool("claude_send", json!({"to": "frontend", "message": "Is the API change merged?\nSecond line."}));
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "Sent to \"frontend\". Claude Code reported no hold or refusal.");
+
+    let line = frontend.line(1);
+    let me = format!("uds:{}", cxc_socket(&home.0, cxc.child.id()).display());
+    assert_eq!(line["msgV"], 1);
+    assert_eq!(line["type"], "user");
+    assert_eq!(line["priority"], "next");
+    assert_eq!(line["from"], me.as_str());
+    assert_eq!(line["msg_id"].as_str().unwrap().len(), 36);
+    assert_eq!(line["message"]["role"], "user");
+    assert_eq!(
+        line["message"]["content"].as_str().unwrap(),
+        format!(
+            "<cross-session-message from=\"{me}\" from-name=\"codex-my-app\">\n\
+             [From a Codex session, not a Claude session and not the user.]\n\
+             Is the API change merged?\nSecond line.\n</cross-session-message>"
+        )
+    );
+    // cxc states no permission mode and sends no auth line.
+    assert_eq!(frontend.lines().len(), 1);
+    assert!(!line.to_string().contains("from-mode"));
+}
+
+#[test]
+fn send_reports_a_hold_and_a_refusal() {
+    let home = TempDir::new();
+    let frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut cxc = start(&home);
+    cxc.tool("claude_list", json!({}));
+    let socket = cxc_socket(&home.0, cxc.child.id());
+
+    let id = cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one"}));
+    let msg_id = frontend.line(1)["msg_id"].as_str().unwrap().to_string();
+    frontend.report(&socket, &msg_id, "held", "The user has to approve it.");
+    let (text, is_error) = cxc.tool_result(id);
+    assert!(!is_error, "{text}");
+    assert_eq!(
+        text,
+        "Sent to \"frontend\". Claude Code holds the message until the user of that session approves it. \
+         Reason given: The user has to approve it."
+    );
+
+    let id = cxc.send_tool("claude_send", json!({"to": "frontend", "message": "two"}));
+    let msg_id = frontend.line(2)["msg_id"].as_str().unwrap().to_string();
+    frontend.report(&socket, &msg_id, "refused", "crossSessionInbound is refuse");
+    let (text, is_error) = cxc.tool_result(id);
+    assert!(is_error, "{text}");
+    assert_eq!(
+        text,
+        "Not delivered to \"frontend\". Claude Code reported \"refused\". Reason given: crossSessionInbound is refuse"
+    );
+}
+
+#[test]
+fn a_late_report_shows_in_the_next_result() {
+    let home = TempDir::new();
+    let frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut cxc = start(&home);
+    cxc.tool("claude_send", json!({"to": "frontend", "message": "one"}));
+    let msg_id = frontend.line(1)["msg_id"].as_str().unwrap().to_string();
+    frontend.report(&cxc_socket(&home.0, cxc.child.id()), &msg_id, "expired", "nobody approved it");
+
+    let text = wait_for("the late report", || {
+        let (text, _) = cxc.tool("claude_list", json!({}));
+        text.contains("---").then_some(text)
+    });
+    assert!(
+        text.ends_with(
+            "\n\n---\n[Notice from cxc, not typed by the user.]\n\
+             Claude Code reported \"expired\" (nobody approved it) for a message that this session sent to \"frontend\"."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn send_rejects_bad_input() {
+    let home = TempDir::new();
+    let frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut cxc = start(&home);
+    for (arguments, expected) in [
+        (json!({"message": "hi"}), "`to` is required"),
+        (json!({"to": "frontend", "message": "  "}), "`message` is required"),
+        (json!({"to": "frontend", "message": "x".repeat(100_001)}), "The message has 100001 bytes and the limit is 100000"),
+        (json!({"to": "backend", "message": "hi"}), "No live session is named \"backend\". Claude Code sessions: \"frontend\"."),
+        (
+            json!({"to": "uds:/nowhere/1.sock", "message": "hi"}),
+            "No live Claude Code session has the address uds:/nowhere/1.sock.",
+        ),
+    ] {
+        let (text, is_error) = cxc.tool("claude_send", arguments);
+        assert!(is_error, "{text}");
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(frontend.lines().is_empty());
+}
+
+#[test]
+fn a_shared_name_needs_the_address() {
+    let home = TempDir::new();
+    let first = FakeClaude::start(&home.0, 1, "dup");
+    let second = FakeClaude::start(&home.0, 2, "dup");
+    let mut cxc = start(&home);
+
+    let (text, is_error) = cxc.tool("claude_send", json!({"to": "dup", "message": "hi"}));
+    assert!(is_error);
+    assert!(text.contains(&first.address()) && text.contains(&second.address()), "{text}");
+
+    let (text, is_error) = cxc.tool("claude_send", json!({"to": second.address(), "message": "hi"}));
+    assert!(!is_error, "{text}");
+    second.line(1);
+    assert!(first.lines().is_empty());
+}
+
+#[test]
+fn a_message_from_claude_shows_in_the_next_result() {
+    let home = TempDir::new();
+    let frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut cxc = start(&home);
+    cxc.tool("claude_list", json!({}));
+    let socket = cxc_socket(&home.0, cxc.child.id());
+
+    // Claude Code connects and closes without a line when it lists its peers.
+    drop(std::os::unix::net::UnixStream::connect(&socket).unwrap());
+    post(&socket, "{\"type\":\"auth\",\"token\":\"not used\"}");
+    post(&socket, "not json");
+    frontend.say(&socket, "frontend", "The build is green.\nShip it?");
+
+    let text = wait_for("the message from Claude", || {
+        let (text, _) = cxc.tool("claude_list", json!({}));
+        text.contains("---").then_some(text)
+    });
+    assert!(
+        text.ends_with(
+            "\n\n---\n[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user.]\n\
+             The build is green.\nShip it?\n(To answer, call claude_send with to: \"frontend\".)"
+        ),
+        "{text}"
+    );
+    // A message is shown once.
+    let (text, _) = cxc.tool("claude_list", json!({}));
+    assert!(!text.contains("---"), "{text}");
+}
+
+#[test]
+fn the_socket_and_the_registry_file_go_away_at_exit() {
+    let home = TempDir::new();
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+
+    let mut cxc = start(&home);
+    cxc.tool("claude_list", json!({}));
+    let pid = cxc.child.id();
+    let (socket, file) = (cxc_socket(&home.0, pid), home.0.join(format!(".claude/sessions/{pid}.json")));
+    assert!(socket.exists() && file.exists());
+    assert!(cxc.close());
+    assert!(!socket.exists() && !file.exists());
+
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        let mut cxc = start(&home);
+        cxc.tool("claude_list", json!({}));
+        let pid = cxc.child.id();
+        let (socket, file) = (cxc_socket(&home.0, pid), home.0.join(format!(".claude/sessions/{pid}.json")));
+        assert!(socket.exists() && file.exists());
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+        assert!(cxc.child.wait().unwrap().success());
+        assert!(!socket.exists() && !file.exists(), "signal {signal}");
+    }
+}
+
+#[test]
+fn files_of_a_dead_cxc_are_removed() {
+    let home = TempDir::new();
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    let old_socket = home.0.join(format!("socks/{dead}.sock"));
+    let old_file = home.0.join(format!(".claude/sessions/{dead}.json"));
+    std::fs::write(&old_socket, "").unwrap();
+    let record =
+        json!({"pid": dead, "name": "codex-my-app", "entrypoint": "cxc", "procStart": "1", "messagingSocketPath": old_socket});
+    std::fs::write(&old_file, record.to_string()).unwrap();
+
+    let mut cxc = start(&home);
+    let (text, _) = cxc.tool("claude_list", json!({}));
+    // The name of the dead process is free again.
+    assert!(text.starts_with("This Codex session is \"codex-my-app\"."), "{text}");
+    assert!(!old_socket.exists() && !old_file.exists());
+}
+
+#[test]
+fn a_second_session_in_the_same_folder_gets_another_name() {
+    let home = TempDir::new();
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut first = start(&home);
+    let mut second = start(&home);
+    let (text, _) = first.tool("claude_list", json!({}));
+    assert!(text.starts_with("This Codex session is \"codex-my-app\"."), "{text}");
+    let (text, _) = second.tool("claude_list", json!({}));
+    assert!(text.starts_with("This Codex session is \"codex-my-app-2\"."), "{text}");
+    // Another Codex session is not a Claude Code session, so it is not listed.
+    assert!(!text.contains("to: \"codex-my-app\""), "{text}");
+}
+
+#[test]
+fn a_socket_folder_that_others_can_enter_is_refused() {
+    let home = TempDir::new();
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+    std::fs::set_permissions(home.0.join("socks"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cxc = start(&home);
+    let (text, is_error) = cxc.tool("claude_list", json!({}));
+    assert!(is_error);
+    assert!(text.contains("is not a private folder of this user"), "{text}");
+}
+
+#[test]
+fn a_registry_in_the_working_folder_is_not_read() {
+    let home = TempDir::new();
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+    // No HOME, and the working folder holds a `.claude/sessions` folder with a live session in it.
+    let mut cxc = Cxc::start(&home.0, &[]);
+    cxc.initialize();
+    let (text, is_error) = cxc.tool("claude_list", json!({}));
+    assert!(!is_error);
+    assert!(text.starts_with("No Claude Code sessions are running"), "{text}");
+}

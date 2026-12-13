@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod bridge;
+mod claude;
+mod inbox;
 mod mcp;
 
 const USAGE: &str = "cxc: messages between Claude Code and Codex sessions on one machine
