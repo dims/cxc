@@ -45,10 +45,8 @@ fn two_sessions_of_one_process_register_apart_and_reach_each_other() {
     let (text, _) = t.cxc.tool_as("lease-b", THREAD_B, "session_list", json!({"name": "docs"}));
     assert!(text.starts_with("This Codex session is \"codex-app-docs\"."), "{text}");
     // A session lists the other session of its process, and not itself.
-    assert!(
-        text.ends_with(&format!("\n\nCodex sessions:\n- to: \"codex-app-api\" {}", t.home.0.join("app").display())),
-        "{text}"
-    );
+    let app = t.home.0.join("app").canonicalize().unwrap();
+    assert!(text.ends_with(&format!("\n\nCodex sessions:\n- to: \"codex-app-api\" {}", app.display())), "{text}");
 
     // Claude Code reads registry files whose names are digits only, and takes the process from the record.
     let registered = t.registered();
