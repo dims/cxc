@@ -30,9 +30,26 @@ pub struct Session {
     pub cwd: String,
     pub status: String,
     pub socket: PathBuf,
-    /// True for a Claude Code session, false for any other program that registered itself.
+    /// True for a Claude Code session.
     pub claude: bool,
+    /// True for a Codex session that cxc registered. Any other program that registered itself has neither flag.
+    pub codex: bool,
     pub pid_domain: Option<String>,
+}
+
+impl Session {
+    /// A session that cxc lists and sends to.
+    pub fn known(&self) -> bool {
+        self.claude || self.codex
+    }
+
+    pub fn kind(&self) -> &'static str {
+        if self.claude {
+            "Claude Code"
+        } else {
+            "Codex"
+        }
+    }
 }
 
 /// One line received on cxc's socket.
@@ -287,6 +304,7 @@ pub fn sessions() -> Vec<Session> {
             status: text(&record, "status"),
             socket: PathBuf::from(text(&record, "messagingSocketPath")),
             claude: record["kind"].is_string() && record["entrypoint"] != ENTRYPOINT,
+            codex: record["entrypoint"] == ENTRYPOINT,
             pid_domain: record["pidDomain"].as_str().map(str::to_string),
         })
         .collect();
@@ -329,27 +347,24 @@ fn remove_stale_sockets(dir: &Path) {
 
 /// Finds the session that `to` names: a session name, or a `uds:` address.
 pub fn resolve<'a>(to: &str, live: &'a [Session]) -> Result<&'a Session, String> {
-    let claude: Vec<&Session> = live.iter().filter(|s| s.claude).collect();
+    let known: Vec<&Session> = live.iter().filter(|s| s.known()).collect();
     if let Some(path) = path_of(to) {
-        return claude.into_iter().find(|s| s.socket == path).ok_or(format!("No live Claude Code session has the address {to}."));
+        return known.into_iter().find(|s| s.socket == path).ok_or(format!("No live session has the address {to}."));
     }
-    let named: Vec<&Session> = claude.iter().copied().filter(|s| s.name == to).collect();
+    let named: Vec<&Session> = known.iter().copied().filter(|s| s.name == to).collect();
     match named.len() {
         1 => Ok(named[0]),
         0 => {
-            let names: Vec<String> = claude.iter().filter(|s| !s.name.is_empty()).map(|s| format!("\"{}\"", s.name)).collect();
+            let names: Vec<String> = known.iter().filter(|s| !s.name.is_empty()).map(|s| format!("\"{}\"", s.name)).collect();
             Err(if names.is_empty() {
-                format!("No live session is named \"{to}\". No Claude Code sessions are running.")
+                format!("No live session is named \"{to}\". No other sessions are running.")
             } else {
-                format!("No live session is named \"{to}\". Claude Code sessions: {}.", names.join(", "))
+                format!("No live session is named \"{to}\". Sessions: {}.", names.join(", "))
             })
         }
         _ => {
             let choices: Vec<String> = named.iter().map(|s| format!("{} ({})", address(&s.socket), s.cwd)).collect();
-            Err(format!(
-                "Several Claude Code sessions are named \"{to}\". Use one of their addresses as `to`: {}.",
-                choices.join("; ")
-            ))
+            Err(format!("Several sessions are named \"{to}\". Use one of their addresses as `to`: {}.", choices.join("; ")))
         }
     }
 }
@@ -396,8 +411,12 @@ pub fn unique_name(base: &str, live: &[Session]) -> String {
 }
 
 /// The folder that the live Claude Code sessions listen in. cxc listens in the same folder.
+/// Without a Claude Code session, the folder of the Codex sessions that registered earlier serves.
 pub fn socket_dir(live: &[Session]) -> Option<PathBuf> {
-    let dirs: Vec<&Path> = live.iter().filter(|s| s.claude).filter_map(|s| s.socket.parent()).collect();
+    let dirs = |claude: bool| -> Vec<&Path> {
+        live.iter().filter(|s| s.known() && s.claude == claude).filter_map(|s| s.socket.parent()).collect()
+    };
+    let dirs = Some(dirs(true)).filter(|dirs| !dirs.is_empty()).unwrap_or_else(|| dirs(false));
     dirs.iter().max_by_key(|dir| dirs.iter().filter(|d| d == dir).count()).map(|dir| dir.to_path_buf())
 }
 
@@ -452,7 +471,8 @@ impl Peer {
     pub fn register(cwd: &Path, work: Option<&str>, on_line: impl Fn(u64, Line) + Send + Sync + 'static) -> Result<Peer, String> {
         remove_stale_records();
         let live = sessions();
-        let dir = socket_dir(&live).ok_or("no Claude Code session is running on this machine")?;
+        let dir = socket_dir(&live)
+            .ok_or("no Claude Code session is running on this machine, and cxc takes the folder for its socket from one")?;
         check_private(&dir)?;
         remove_stale_sockets(&dir);
 
@@ -484,7 +504,7 @@ impl Peer {
             "entrypoint": ENTRYPOINT, "version": concat!("cxc/", env!("CARGO_PKG_VERSION")),
             "messagingSocketPath": socket.to_string_lossy(), "status": "idle", "updatedAt": now, "statusUpdatedAt": now,
         });
-        let domain = pid_domain().or_else(|| live.iter().filter(|s| s.claude).find_map(|s| s.pid_domain.clone()));
+        let domain = pid_domain().or_else(|| live.iter().filter(|s| s.known()).find_map(|s| s.pid_domain.clone()));
         if let Some(domain) = domain {
             record["pidDomain"] = json!(domain);
         }
@@ -578,6 +598,7 @@ mod tests {
             status: "idle".into(),
             socket: socket.into(),
             claude,
+            codex: false,
             pid_domain: None,
         }
     }
@@ -702,9 +723,11 @@ mod tests {
         assert!(several.contains("uds:/s/2.sock") && several.contains("uds:/s/3.sock"), "{several}");
         let missing = resolve("nobody", &live).err().unwrap();
         assert!(missing.contains("\"frontend\""), "{missing}");
-        // Another bridge is not a Claude Code session, so its name does not resolve.
+        // A program that is neither Claude Code nor cxc does not resolve. A Codex session of cxc does.
         assert!(resolve("codex-app", &live).is_err());
         assert!(resolve("uds:/s/4.sock", &live).is_err());
+        let codex = Session { codex: true, ..session("codex-api", "/s/5.sock", false) };
+        assert_eq!(resolve("codex-api", &[codex]).unwrap().socket, Path::new("/s/5.sock"));
     }
 
     #[test]
@@ -716,7 +739,10 @@ mod tests {
             session("codex-x", "/elsewhere/4.sock", false),
         ];
         assert_eq!(socket_dir(&live).unwrap(), Path::new("/run/user/1/cc-socks"));
+        // A program that is neither Claude Code nor cxc gives no folder. A Codex session of cxc does, when no Claude Code runs.
         assert_eq!(socket_dir(&live[3..]), None);
+        let codex = Session { codex: true, ..session("codex-y", "/run/user/1/cc-socks/cxc-5.sock", false) };
+        assert_eq!(socket_dir(&[codex]).unwrap(), Path::new("/run/user/1/cc-socks"));
     }
 
     #[test]

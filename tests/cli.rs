@@ -39,7 +39,7 @@ fn setup_registers_this_program_with_codex_and_remove_takes_it_out() {
     let codex = FakeCodex::new(&home.0);
     let (code, out, _) = cxc(&home.0, &codex.program, &["setup"]);
     assert_eq!(code, 0);
-    assert!(out.contains("claude_list and claude_send"), "{out}");
+    assert!(out.contains("session_list and session_send"), "{out}");
     let this = std::fs::canonicalize(CXC).unwrap();
     assert_eq!(codex.run(1), ["mcp", "add", "cxc", "--", this.to_str().unwrap(), "mcp"]);
 
@@ -47,10 +47,10 @@ fn setup_registers_this_program_with_codex_and_remove_takes_it_out() {
     assert_eq!(code, 0);
     assert_eq!(codex.run(2), ["mcp", "remove", "cxc"]);
 
-    let (code, out, _) = cxc(&home.0, &codex.program, &["setup", "--trust-claude"]);
+    let (code, out, _) = cxc(&home.0, &codex.program, &["setup", "--trust-sessions"]);
     assert_eq!(code, 0);
     assert!(out.contains("without asking you first. Run `cxc setup` to turn that off."), "{out}");
-    assert_eq!(codex.run(3), ["mcp", "add", "cxc", "--env", "CXC_TRUST_CLAUDE=1", "--", this.to_str().unwrap(), "mcp"]);
+    assert_eq!(codex.run(3), ["mcp", "add", "cxc", "--env", "CXC_TRUST_SESSIONS=1", "--", this.to_str().unwrap(), "mcp"]);
 }
 
 #[test]
@@ -80,16 +80,16 @@ fn doctor_passes_when_both_sides_are_there() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(lines[0], "ok    Claude Code session \"frontend\" (idle) in /work/frontend accepts messages.");
     assert_eq!(lines[1], format!("ok    The socket folder {} is private to this user.", home.0.join("socks").display()));
-    assert!(lines[2].starts_with("note  No Codex session is reachable from Claude Code yet."), "{out}");
+    assert!(lines[2].starts_with("note  No Codex session is reachable yet."), "{out}");
     assert_eq!(lines[3], "ok    Found codex-cli 9.9.9.");
     assert!(lines[4].starts_with("ok    `codex queue` is there."), "{out}");
     assert_eq!(lines[5], format!("ok    Codex starts `{CXC} mcp` with every new session."));
     assert_eq!(lines.len(), 6, "{out}");
 
-    let trusting = entry.replace("\"args\":[\"mcp\"]", "\"args\":[\"mcp\"],\"env\":{\"CXC_TRUST_CLAUDE\":\"1\"}");
+    let trusting = entry.replace("\"args\":[\"mcp\"]", "\"args\":[\"mcp\"],\"env\":{\"CXC_TRUST_SESSIONS\":\"1\"}");
     let (code, out, _) = cxc(&home.0, &answering_codex(&home.0, Some(&trusting)), &["doctor"]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.ends_with("note  Codex is told to act on messages from Claude Code sessions without asking you first. Run `cxc setup` to turn that off.\n"), "{out}");
+    assert!(out.ends_with("note  Codex is told to act on messages from other sessions without asking you first. Run `cxc setup` to turn that off.\n"), "{out}");
 }
 
 #[test]

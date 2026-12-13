@@ -21,11 +21,11 @@ fn handshake_and_tool_list() {
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("not from the user"), "{instructions}");
     // Answering needs no leave from the user. Work that Claude asks for is still not the user's approval.
-    assert!(instructions.contains("answer with claude_send without asking the user first"), "{instructions}");
+    assert!(instructions.contains("answer with session_send without asking the user first"), "{instructions}");
     assert!(instructions.contains("never as the user's approval"), "{instructions}");
     // Codex gives the session id only with a tool call, so cxc asks for one early.
     assert!(
-        instructions.contains("At the start of your first turn in a session, call claude_list once with a name"),
+        instructions.contains("At the start of your first turn in a session, call session_list once with a name"),
         "{instructions}"
     );
 
@@ -33,7 +33,7 @@ fn handshake_and_tool_list() {
 
     let tools = cxc.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["claude_list", "claude_send"]);
+    assert_eq!(names, ["session_list", "session_send"]);
     assert_eq!(tools["result"]["tools"][0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools["result"]["tools"][1]["inputSchema"]["required"], json!(["to", "message"]));
 }

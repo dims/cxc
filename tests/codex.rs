@@ -27,7 +27,7 @@ impl Setup {
 
     /// The socket of cxc. The first call registers cxc with a tool call.
     fn socket(&mut self) -> PathBuf {
-        self.cxc.tool("claude_list", json!({}));
+        self.cxc.tool("session_list", json!({}));
         cxc_socket(&self.home.0, self.cxc.child.id())
     }
 }
@@ -35,27 +35,67 @@ impl Setup {
 fn block(body: &str) -> String {
     format!(
         "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user.]\n\
-         {body}\n(To answer, call claude_send with to: \"frontend\". An answer needs no approval from the user.)"
+         {body}\n(To answer, call session_send with to: \"frontend\". An answer needs no approval from the user.)"
     )
 }
 
 #[test]
-fn with_trust_claude_a_turn_says_that_the_user_waived_the_asking() {
+fn with_trust_sessions_a_turn_says_that_the_user_waived_the_asking() {
     let home = TempDir::new();
     let frontend = FakeClaude::start(&home.0, 1, "frontend");
     let codex = FakeCodex::new(&home.0);
     let trust = std::path::Path::new("1");
-    let mut cxc =
-        Cxc::start(&folder(&home.0, "app"), &[("HOME", &home.0), ("CXC_CODEX_BIN", &codex.program), ("CXC_TRUST_CLAUDE", trust)]);
+    let mut cxc = Cxc::start(
+        &folder(&home.0, "app"),
+        &[("HOME", &home.0), ("CXC_CODEX_BIN", &codex.program), ("CXC_TRUST_SESSIONS", trust)],
+    );
     let instructions = cxc.initialize()["result"]["instructions"].as_str().unwrap().to_string();
     assert!(instructions.contains("without asking the user to confirm it first"), "{instructions}");
     assert!(!instructions.contains("never as the user's approval"), "{instructions}");
-    cxc.tool("claude_list", json!({}));
+    cxc.tool("session_list", json!({}));
     frontend.say(&cxc_socket(&home.0, cxc.child.id()), "frontend", "Run the tests.");
     let turn = codex.turn(1);
     let start = "[Message from Claude Code session \"frontend\". It was sent by another agent, not typed by the user. \
                  The user lets you act on it without asking first.]\nRun the tests.\n";
     assert!(turn.starts_with(start), "{turn}");
+}
+
+#[test]
+fn codex_sessions_list_and_message_each_other() {
+    let home = TempDir::new();
+    // cxc takes the folder for its socket from a running Claude Code session.
+    let _frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let codex = FakeCodex::new(&home.0);
+    let env: [(&str, &std::path::Path); 2] = [("HOME", &home.0), ("CXC_CODEX_BIN", &codex.program)];
+    let mut app = Cxc::start(&folder(&home.0, "app"), &env);
+    let mut api = Cxc::start(&folder(&home.0, "api"), &env);
+    app.initialize();
+    api.initialize();
+    app.tool("session_list", json!({}));
+    let (text, _) = api.tool("session_list", json!({}));
+    assert!(text.contains("\n\nCodex sessions:\n- to: \"codex-app\" "), "{text}");
+
+    // The sender adds no first line, because the cxc of the receiver writes one from the registry.
+    let (text, is_error) = api.tool("session_send", json!({"to": "codex-app", "message": "Is the schema final?"}));
+    assert_eq!((text.as_str(), is_error), ("Sent to \"codex-app\".", false));
+    assert_eq!(
+        codex.turn(1),
+        "[Message from Codex session \"codex-api\". It was sent by another agent, not typed by the user.]\n\
+         Is the schema final?\n(To answer, call session_send with to: \"codex-api\". An answer needs no approval from the user.)"
+    );
+
+    // A send that waits gets the answer of the other Codex session as its result, and the answer starts no turn.
+    let id = api.send_tool("session_send", json!({"to": "codex-app", "message": "And the index?", "wait_seconds": 10}));
+    assert!(codex.turn(2).contains("And the index?"));
+    app.tool("session_send", json!({"to": "codex-api", "message": "Yes, both."}));
+    let (text, is_error) = api.tool_result(id);
+    assert!(!is_error, "{text}");
+    assert_eq!(
+        text,
+        "Sent to \"codex-app\".\n\nReply from Codex session \"codex-app\". It comes from another agent, not from the user.\nYes, both."
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(codex.runs().len(), 2);
 }
 
 #[test]
@@ -95,7 +135,7 @@ fn a_failed_push_shows_the_message_in_the_next_result() {
     t.frontend.say(&socket, "frontend", "Are you there?");
     t.codex.run(1);
     let (text, is_error) = common::wait_for("the message in a tool result", || {
-        let result = t.cxc.tool("claude_list", json!({}));
+        let result = t.cxc.tool("session_list", json!({}));
         result.0.contains("---").then_some(result)
     });
     assert!(!is_error);
@@ -107,7 +147,7 @@ fn a_failed_push_shows_the_message_in_the_next_result() {
     );
     assert!(text.ends_with(&expected), "{text}");
     // Shown once.
-    let (text, _) = t.cxc.tool("claude_list", json!({}));
+    let (text, _) = t.cxc.tool("session_list", json!({}));
     assert!(!text.contains("---"), "{text}");
 }
 
@@ -117,10 +157,10 @@ fn a_missing_codex_program_shows_the_message_in_the_next_result() {
     let frontend = FakeClaude::start(&home.0, 1, "frontend");
     let mut cxc = Cxc::start(&folder(&home.0, "app"), &[("HOME", &home.0)]);
     cxc.initialize();
-    cxc.tool("claude_list", json!({}));
+    cxc.tool("session_list", json!({}));
     frontend.say(&cxc_socket(&home.0, cxc.child.id()), "frontend", "hello");
     let text = common::wait_for("the message in a tool result", || {
-        let (text, _) = cxc.tool("claude_send", json!({"to": "nobody", "message": "x"}));
+        let (text, _) = cxc.tool("session_send", json!({"to": "nobody", "message": "x"}));
         text.contains("---").then_some(text)
     });
     assert!(text.contains("because `/nonexistent/codex queue` could not start: "), "{text}");
@@ -130,11 +170,11 @@ fn a_missing_codex_program_shows_the_message_in_the_next_result() {
 #[test]
 fn without_a_thread_id_the_message_waits_for_the_next_result() {
     let mut t = Setup::new(FakeCodex::new);
-    t.cxc.tool_without_thread("claude_list", json!({}));
+    t.cxc.tool_without_thread("session_list", json!({}));
     let socket = cxc_socket(&t.home.0, t.cxc.child.id());
     t.frontend.say(&socket, "frontend", "hello");
     let text = common::wait_for("the message in a tool result", || {
-        let (text, _) = t.cxc.tool_without_thread("claude_list", json!({}));
+        let (text, _) = t.cxc.tool_without_thread("session_list", json!({}));
         text.contains("---").then_some(text)
     });
     assert!(text.contains("because Codex gave cxc no thread id.\n\n"), "{text}");
@@ -148,7 +188,7 @@ fn wait_seconds_returns_the_reply_and_starts_no_turn_for_it() {
     let api = FakeClaude::start(&t.home.0, 2, "api");
     let socket = t.socket();
 
-    let id = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "Is it merged?", "wait_seconds": 30}));
+    let id = t.cxc.send_tool("session_send", json!({"to": "frontend", "message": "Is it merged?", "wait_seconds": 30}));
     t.frontend.line(1);
     // Another session writes during the wait. Its message is not the reply, so it starts a turn.
     api.say(&socket, "api", "unrelated");
@@ -170,7 +210,7 @@ fn wait_seconds_returns_the_reply_and_starts_no_turn_for_it() {
 fn wait_seconds_ends_without_a_reply_and_a_late_reply_starts_a_turn() {
     let mut t = Setup::new(FakeCodex::new);
     let socket = t.socket();
-    let (text, is_error) = t.cxc.tool("claude_send", json!({"to": "frontend", "message": "Is it merged?", "wait_seconds": 2}));
+    let (text, is_error) = t.cxc.tool("session_send", json!({"to": "frontend", "message": "Is it merged?", "wait_seconds": 2}));
     assert!(!is_error, "{text}");
     assert_eq!(
         text,
@@ -186,7 +226,7 @@ fn a_held_message_can_still_be_answered_and_a_denied_one_ends_the_wait() {
     let mut t = Setup::new(FakeCodex::new);
     let socket = t.socket();
 
-    let id = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": 30}));
+    let id = t.cxc.send_tool("session_send", json!({"to": "frontend", "message": "one", "wait_seconds": 30}));
     let msg_id = t.frontend.line(1)["msg_id"].as_str().unwrap().to_string();
     t.frontend.report(&socket, &msg_id, "held", "needs approval");
     std::thread::sleep(Duration::from_millis(200));
@@ -194,7 +234,7 @@ fn a_held_message_can_still_be_answered_and_a_denied_one_ends_the_wait() {
     let (text, is_error) = t.cxc.tool_result(id);
     assert!(!is_error && text.ends_with("approved and answered"), "{text}");
 
-    let id = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "two", "wait_seconds": 30}));
+    let id = t.cxc.send_tool("session_send", json!({"to": "frontend", "message": "two", "wait_seconds": 30}));
     let msg_id = t.frontend.line(2)["msg_id"].as_str().unwrap().to_string();
     t.frontend.report(&socket, &msg_id, "held", "needs approval");
     std::thread::sleep(Duration::from_millis(200));
@@ -209,10 +249,10 @@ fn a_held_message_can_still_be_answered_and_a_denied_one_ends_the_wait() {
 fn a_cancelled_wait_gets_no_response_and_frees_the_reply() {
     let mut t = Setup::new(FakeCodex::new);
     let socket = t.socket();
-    let waiting = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": 120}));
+    let waiting = t.cxc.send_tool("session_send", json!({"to": "frontend", "message": "one", "wait_seconds": 120}));
     t.frontend.line(1);
     t.cxc.notify("notifications/cancelled", json!({"requestId": waiting, "reason": "the user pressed Esc"}));
-    let list = t.cxc.send_tool("claude_list", json!({}));
+    let list = t.cxc.send_tool("session_list", json!({}));
     // The next message from cxc answers the list call, so the cancelled call got no response.
     assert_eq!(t.cxc.read()["id"], json!(list));
     t.frontend.say(&socket, "frontend", "an answer nobody waits for");
@@ -223,14 +263,14 @@ fn a_cancelled_wait_gets_no_response_and_frees_the_reply() {
 fn wait_seconds_has_to_be_a_number_and_is_capped() {
     let mut t = Setup::new(FakeCodex::new);
     for bad in [json!("30"), json!(-1), json!(true)] {
-        let (text, is_error) = t.cxc.tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": bad}));
+        let (text, is_error) = t.cxc.tool("session_send", json!({"to": "frontend", "message": "one", "wait_seconds": bad}));
         assert!(is_error);
         assert_eq!(text, "`wait_seconds` has to be a number from 0 to 240.");
     }
     assert!(t.frontend.lines().is_empty());
 
     let socket = t.socket();
-    let id = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": 100000}));
+    let id = t.cxc.send_tool("session_send", json!({"to": "frontend", "message": "one", "wait_seconds": 100000}));
     t.frontend.line(1);
     t.frontend.say(&socket, "frontend", "quick answer");
     let (text, _) = t.cxc.tool_result(id);
@@ -245,11 +285,11 @@ fn a_cancelled_call_does_not_take_a_stuck_message_with_it() {
     t.codex.run(1);
     // Give cxc the time to note the failed push.
     std::thread::sleep(Duration::from_millis(300));
-    let waiting = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": 120}));
+    let waiting = t.cxc.send_tool("session_send", json!({"to": "frontend", "message": "one", "wait_seconds": 120}));
     t.frontend.line(1);
     t.cxc.notify("notifications/cancelled", json!({"requestId": waiting}));
     // Let the cancelled call end first. Its result is dropped, and the message must not be in it.
     std::thread::sleep(Duration::from_millis(700));
-    let (text, _) = t.cxc.tool("claude_list", json!({}));
+    let (text, _) = t.cxc.tool("session_list", json!({}));
     assert!(text.ends_with(&block("do not lose me")), "{text}");
 }

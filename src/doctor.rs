@@ -78,11 +78,13 @@ fn claude_side(report: &mut Report) {
             Err(e) => report.fail(&format!("cxc will not listen there: {e}. Only this user may have access (mode 0700).")),
         }
     }
-    let codex_sessions: Vec<String> = live.iter().filter(|s| !s.claude).map(|s| format!("\"{}\"", s.name)).collect();
+    let codex_sessions: Vec<String> = live.iter().filter(|s| s.codex).map(|s| format!("\"{}\"", s.name)).collect();
     if codex_sessions.is_empty() {
-        report.note("No Codex session is reachable from Claude Code yet. A session becomes reachable when it first uses claude_list or claude_send.");
+        report.note(
+            "No Codex session is reachable yet. A session becomes reachable when it first uses session_list or session_send.",
+        );
     } else {
-        report.ok(&format!("Claude Code can reach these Codex sessions with SendMessage: {}.", codex_sessions.join(", ")));
+        report.ok(&format!("These Codex sessions are reachable: {}.", codex_sessions.join(", ")));
     }
 }
 
@@ -114,7 +116,7 @@ fn codex_side(report: &mut Report) {
     } else {
         report.ok(&format!("Codex starts `{command} mcp` with every new session."));
         if entry["transport"]["env"][bridge::TRUST_ENV] == "1" {
-            report.note("Codex is told to act on messages from Claude Code sessions without asking you first. Run `cxc setup` to turn that off.");
+            report.note("Codex is told to act on messages from other sessions without asking you first. Run `cxc setup` to turn that off.");
         }
         let this = std::env::current_exe().and_then(|exe| exe.canonicalize()).ok();
         if this.as_deref() != std::path::Path::new(command).canonicalize().ok().as_deref() {

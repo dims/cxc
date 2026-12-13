@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What cxc has received from Claude Code and has not yet handed to Codex.
 //!
-//! A message from Claude leaves by one of three ways. A `claude_send` call that waits for a reply from
+//! A message from Claude leaves by one of three ways. A `session_send` call that waits for a reply from
 //! that session takes it. Otherwise the push thread takes it and starts a turn in Codex. If that fails,
 //! the message stays here and goes out with the result of the next tool call.
 

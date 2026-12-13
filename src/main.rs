@@ -12,11 +12,11 @@ use std::process::Command;
 const USAGE: &str = "cxc: messages between Claude Code and Codex sessions on one machine
 
 Usage:
-  cxc setup                 register cxc with Codex (runs `codex mcp add`)
-  cxc setup --trust-claude  the same, and Codex acts on messages from Claude Code without asking you first
-  cxc setup --remove        remove that registration
-  cxc doctor                check that both sides can be reached
-  cxc mcp                   run as an MCP server (Codex starts this)
+  cxc setup                   register cxc with Codex (runs `codex mcp add`)
+  cxc setup --trust-sessions  the same, and Codex acts on messages from other sessions without asking you first
+  cxc setup --remove          remove that registration
+  cxc doctor                  check that both sides can be reached
+  cxc mcp                     run as an MCP server (Codex starts this)
   cxc --version
 ";
 
@@ -61,12 +61,12 @@ fn setup(trust: bool) -> i32 {
     args.extend(["--", exe, "mcp"]);
     let code = codex(&args);
     if code == 0 {
-        say("\nCodex now starts cxc with every new session, and the session has the tools claude_list and claude_send.\n\
-             Try it in Codex: \"List the Claude Code sessions.\"\n\
-             Claude Code sees a Codex session after that session has used one of the two tools.\n\
+        say("\nCodex now starts cxc with every new session, and the session has the tools session_list and session_send.\n\
+             Try it in Codex: \"List the other sessions.\"\n\
+             Other sessions see a Codex session after it has used one of the two tools.\n\
              Run `cxc doctor` to check both sides.");
         if trust {
-            say("Codex is told to act on messages from Claude Code sessions without asking you first. Run `cxc setup` to turn that off.");
+            say("Codex is told to act on messages from other sessions without asking you first. Run `cxc setup` to turn that off.");
         }
     }
     code
@@ -78,7 +78,7 @@ fn main() {
     let code = match args[..] {
         ["mcp"] => mcp::serve(),
         ["setup"] => setup(false),
-        ["setup", "--trust-claude"] => setup(true),
+        ["setup", "--trust-sessions"] => setup(true),
         ["setup", "--remove"] => codex(&["mcp", "remove", MCP_NAME]),
         ["doctor"] => doctor::run(),
         ["--version" | "-V"] => {
