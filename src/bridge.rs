@@ -97,6 +97,10 @@ impl Bridge {
             "claude_send" => self.send(args, call),
             _ => return Err(format!("Unknown tool: {name}")),
         };
+        // Codex drops the result of a cancelled call, so nothing more may ride on it.
+        if call.finish() {
+            return outcome;
+        }
         // What could not start a turn of its own goes out with this result, so that it is not lost.
         let more = match self.inbox.take_stuck() {
             None => String::new(),
@@ -187,7 +191,8 @@ impl Bridge {
     }
 
     fn send(&self, args: &Value, call: &Call) -> Result<String, String> {
-        let to = args["to"].as_str().map(str::trim).filter(|to| !to.is_empty());
+        // claude_list prints names in quotes, and a model can copy the quotes.
+        let to = args["to"].as_str().map(|to| to.trim().trim_matches('"').trim()).filter(|to| !to.is_empty());
         let to = to.ok_or("`to` is required. Give a session name from claude_list.")?;
         let message = args["message"].as_str().filter(|message| !message.trim().is_empty());
         let message = message.ok_or("`message` is required and cannot be empty.")?;

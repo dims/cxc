@@ -217,3 +217,20 @@ fn wait_seconds_has_to_be_a_number_and_is_capped() {
     let (text, _) = t.cxc.tool_result(id);
     assert!(text.ends_with("quick answer"), "{text}");
 }
+
+#[test]
+fn a_cancelled_call_does_not_take_a_stuck_message_with_it() {
+    let mut t = Setup::new(FakeCodex::failing);
+    let socket = t.socket();
+    t.frontend.say(&socket, "frontend", "do not lose me");
+    t.codex.run(1);
+    // Give cxc the time to note the failed push.
+    std::thread::sleep(Duration::from_millis(300));
+    let waiting = t.cxc.send_tool("claude_send", json!({"to": "frontend", "message": "one", "wait_seconds": 120}));
+    t.frontend.line(1);
+    t.cxc.notify("notifications/cancelled", json!({"requestId": waiting}));
+    // Let the cancelled call end first. Its result is dropped, and the message must not be in it.
+    std::thread::sleep(Duration::from_millis(700));
+    let (text, _) = t.cxc.tool("claude_list", json!({}));
+    assert!(text.ends_with(&block("do not lose me")), "{text}");
+}

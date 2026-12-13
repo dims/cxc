@@ -258,18 +258,21 @@ fn pid_of(record: &Value) -> u32 {
     record["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0)
 }
 
+/// False for a registry file from another container or host, where its process id means another process.
+fn same_domain(record: &Value) -> bool {
+    match (pid_domain(), record["pidDomain"].as_str()) {
+        (Some(mine), Some(theirs)) => mine == theirs,
+        _ => true,
+    }
+}
+
 /// The live sessions other than this process, sorted by name.
 pub fn sessions() -> Vec<Session> {
-    let domain = pid_domain();
     let text = |record: &Value, key: &str| record[key].as_str().unwrap_or("").to_string();
     let mut live: Vec<Session> = records()
         .into_iter()
         .filter(|(_, record)| {
-            let same_domain = match (&domain, record["pidDomain"].as_str()) {
-                (Some(mine), Some(theirs)) => mine == theirs,
-                _ => true,
-            };
-            pid_of(record) != std::process::id() && same_domain && alive(pid_of(record), record["procStart"].as_str())
+            pid_of(record) != std::process::id() && same_domain(record) && alive(pid_of(record), record["procStart"].as_str())
         })
         .map(|(_, record)| Session {
             name: text(&record, "name"),
@@ -294,7 +297,8 @@ fn socket_name(pid: u32) -> String {
 fn remove_stale_records() {
     for (file, record) in records() {
         let pid = pid_of(&record);
-        if record["entrypoint"] == ENTRYPOINT && pid != std::process::id() && !alive(pid, record["procStart"].as_str()) {
+        let from_cxc = record["entrypoint"] == ENTRYPOINT && same_domain(&record);
+        if from_cxc && pid != std::process::id() && !alive(pid, record["procStart"].as_str()) {
             let _ = fs::remove_file(file);
         }
     }
@@ -307,7 +311,10 @@ fn remove_stale_sockets(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let pid = name.to_str().and_then(|name| name.strip_prefix("cxc-")?.strip_suffix(".sock")?.parse::<u32>().ok());
-        if pid.is_some_and(|pid| pid != std::process::id() && socket_name(pid) == name.to_string_lossy() && !alive(pid, None)) {
+        let dead =
+            pid.is_some_and(|pid| pid != std::process::id() && socket_name(pid) == name.to_string_lossy() && !alive(pid, None));
+        // A socket that still accepts connections belongs to a running cxc, for example one in a container.
+        if dead && UnixStream::connect(entry.path()).is_err() {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -427,6 +434,9 @@ impl Peer {
         remove_stale_sockets(&dir);
 
         let pid = std::process::id();
+        // Everything that can fail comes before the socket, so that a failure leaves no socket behind.
+        let started = proc_start(pid).ok_or("cannot read the start time of this process")?;
+        let registry_file = registry_dir().ok_or("HOME is not set")?.join(format!("{pid}.json"));
         let socket = dir.join(socket_name(pid));
         if fs::symlink_metadata(&socket).is_ok() {
             if UnixStream::connect(&socket).is_ok() {
@@ -450,7 +460,7 @@ impl Peer {
         // No `kind`: Claude Code lists the peer without it, and the field marks Claude Code's own sessions.
         let mut record = json!({
             "pid": pid, "cwd": cwd.to_string_lossy(), "name": name, "nameSource": "user", "nameSince": now, "startedAt": now,
-            "procStart": proc_start(pid).ok_or("cannot read this process's start time")?,
+            "procStart": started,
             "peerProtocol": 1, "peerFeatures": [],
             "entrypoint": ENTRYPOINT, "version": concat!("cxc/", env!("CARGO_PKG_VERSION")),
             "messagingSocketPath": socket.to_string_lossy(), "status": "idle", "updatedAt": now, "statusUpdatedAt": now,
@@ -459,7 +469,6 @@ impl Peer {
         if let Some(domain) = domain {
             record["pidDomain"] = json!(domain);
         }
-        let registry_file = registry_dir().ok_or("HOME is not set")?.join(format!("{pid}.json"));
         let written = write_private(&registry_file, &record.to_string());
         if let Err(e) = written {
             let _ = fs::remove_file(&socket);

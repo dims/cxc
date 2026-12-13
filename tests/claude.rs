@@ -182,6 +182,17 @@ fn a_shared_name_needs_the_address() {
 }
 
 #[test]
+fn a_name_in_quotes_is_accepted() {
+    let home = TempDir::new();
+    let frontend = FakeClaude::start(&home.0, 1, "frontend");
+    let mut cxc = start(&home);
+    let (text, is_error) = cxc.tool("claude_send", json!({"to": " \"frontend\" ", "message": "hi"}));
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "Sent to \"frontend\". Claude Code reported no hold or refusal.");
+    frontend.line(1);
+}
+
+#[test]
 fn only_message_lines_reach_codex() {
     let home = TempDir::new();
     let frontend = FakeClaude::start(&home.0, 1, "frontend");
@@ -248,6 +259,11 @@ fn files_of_a_dead_cxc_are_removed() {
     let lone_socket = home.0.join(format!("socks/cxc-{}.sock", gone.id()));
     gone.wait().unwrap();
     std::fs::write(&lone_socket, "").unwrap();
+    // A socket with the name of a dead process stays while something still listens on it.
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let live_socket = home.0.join(format!("socks/cxc-{}.sock", gone.id()));
+    gone.wait().unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(&live_socket).unwrap();
     // Files that are not from cxc stay, also when their process is gone.
     let other_socket = home.0.join(format!("socks/{dead}.sock"));
     let other_file = home.0.join(".claude/sessions/7.json");
@@ -263,7 +279,7 @@ fn files_of_a_dead_cxc_are_removed() {
     // The name of the dead process is free again.
     assert!(text.starts_with("This Codex session is \"codex-my-app\"."), "{text}");
     assert!(!old_socket.exists() && !old_file.exists() && !lone_socket.exists());
-    assert!(other_socket.exists() && other_file.exists());
+    assert!(other_socket.exists() && other_file.exists() && live_socket.exists());
 }
 
 #[test]
