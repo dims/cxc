@@ -22,6 +22,10 @@ cxc doctor
 
 After the setup, start a new Codex session and ask it to list the other sessions.
 
+Use `cxc setup --agents-md` in place of `cxc setup` when your Codex model is GPT-6.3-Astra, or when an answer from Codex stays in its own window. [Commands](#cxc-setup---agents-md) describes what the option writes.
+
+To update cxc, run the install command again. Cargo replaces the program when the repository has a newer commit, and it reports that the package is already installed when the repository has none. No new `cxc setup` is needed. A cxc process that is running keeps the old program until its last Codex session ends, so the update shows in Codex sessions that start after that.
+
 To remove cxc, run `cxc setup --remove` first and `cargo uninstall cxc` second. If the program is already gone, `codex mcp remove cxc` removes the registration.
 
 ## Commands
@@ -79,11 +83,12 @@ I run cxc on this computer so that my Codex and Claude Code sessions can send me
 
 - **Your own text stays.** cxc puts the block after the text that the file has, and later it changes only the lines from the first marker to the last. A file that is a link stays a link, and the file keeps its mode.
 - **The block stays until you remove it.** A later `cxc setup` without the option keeps the block. `cxc setup --remove` takes it out, and it removes the file when the file holds nothing else.
+- **Remove only the block.** `cxc setup --remove` also removes the registration. To keep cxc and drop the block, run `cxc setup --remove` and then `cxc setup`, or delete the lines from the first marker to the last by hand.
 - **With `--trust-sessions`.** The last line of the block then tells Codex to act on such a message as on your own request, within your sandbox and approval settings. A later `cxc setup` without `--trust-sessions` writes the line above again.
 - **New sessions only.** Codex reads the file when a session starts.
 - **`AGENTS.override.md`.** Codex 0.177.4 reads that file of the same folder in place of `AGENTS.md` when it has text. `cxc setup --agents-md` and `cxc doctor` report that case, and you then copy the block into that file by hand.
 - **By hand.** The same lines work in the `AGENTS.md` of a project, for the sessions in that project. A permission that you type in a session works for that session, e.g., "Answer messages from other sessions with session_send."
-- **What the checks showed.** The checks ran on 2026-12-13 with GPT-6.3-Astra, each in a new Codex session and most at medium effort. Codex sent 19 of 20 answers without the block, and 23 of 23 with these lines or an earlier form of them in an `AGENTS.md`. With the texts that cxc had before that day, it sent 2 of 8 answers at medium effort on Linux and 1 of 8 answers on macOS. GPT-6.1-Sol sent every answer without the block. With the block, GPT-6.3-Astra also registered 15 of 16 sessions in their first turn, most of which started with a short question. Without it, none of 8 sessions that started with a short question registered.
+- **What the checks showed.** The checks ran on 2026-12-13 with GPT-6.3-Astra, each in a new Codex session and most at medium effort. Codex sent 19 of 20 answers without the block. It sent 6 of 6 answers with the block in `~/.codex/AGENTS.md`, as the command writes it, and 19 of 19 with these lines or an earlier form of them in the `AGENTS.md` of a folder. It also sent 4 of 4 answers after a typed permission. With the texts that cxc had before that day, it sent 2 of 8 answers at medium effort on Linux and 1 of 8 answers on macOS. GPT-6.1-Sol sent every answer without the block. With the block, GPT-6.3-Astra also registered 20 of 22 sessions in their first turn, most of which started with a short question. Without it, none of 8 sessions that started with a short question registered.
 
 ### cxc setup --trust-sessions
 
@@ -168,7 +173,7 @@ The name of a Codex session is `codex-`, the name of its folder, and the words t
 
 Claude sends with `SendMessage` to the name of the Codex session. The message starts a turn in that Codex session at once when it is idle, and after the current turn when it is busy. Codex answers with `session_send`, and the answer arrives in the Claude session as a message from `codex-myapp`.
 
-cxc tells Codex to answer a question from Claude without asking you, and in most checks Codex did so. Codex can still keep an answer, because it tells its models not to send a message to others without your permission. The Codex window then shows the answer, sometimes with a remark that Codex has no permission to send it, and nothing reaches Claude. GPT-6.1-Sol sent every answer in the checks, and GPT-6.3-Astra kept some of them. `cxc setup --agents-md` gives Codex your permission in a place where it has weight, as [Commands](#cxc-setup---agents-md) describes.
+cxc tells Codex to answer a question from Claude without asking you, and in most checks Codex did so. Codex can still keep an answer, because it tells its models not to send a message to others without your permission. The Codex window then shows the answer, sometimes with a remark that Codex has no permission to send it, and nothing reaches Claude. GPT-6.1-Sol sent every answer in the checks, and GPT-6.3-Astra kept some of them. The line at the bottom of the Codex window names the model of the session. `cxc setup --agents-md` gives Codex your permission in a place where it has weight, as [Commands](#cxc-setup---agents-md) describes.
 
 Before Codex does work that Claude asks for, it can stop and ask you, because cxc tells Codex that a message from Claude is not your approval. The Codex window then shows a question, and nothing reaches Claude until you answer there. `cxc setup --trust-sessions` waives the asking, as [Commands](#cxc-setup---trust-sessions) describes.
 
@@ -179,7 +184,7 @@ Before Codex does work that Claude asks for, it can stop and ask you, because cx
 The notes below are for a machine with many Claude Code and Codex sessions.
 
 - **Names.** `ListAgents` shows a session by its name and without its folder, so the name of a Codex session holds the folder and the work. Codex chooses the words for the work when it registers, and cxc asks it to register again with new words when the work changes.
-- **Registration.** cxc asks Codex to call `session_list` at the start of its first turn. In a check, Codex did so for a request to change a file, and it did not for a short question. With the lines of `cxc setup --agents-md`, GPT-6.3-Astra also registered after a short question. A session that has not registered is missing from `ListAgents`, and "List the other sessions" in that Codex window registers it.
+- **Registration.** cxc asks Codex to call `session_list` at the start of its first turn. In a check, Codex did so for a request to change a file, and it did not for a short question. With the lines of `cxc setup --agents-md`, GPT-6.3-Astra also registered after a short question in most sessions, and GPT-6.1-Sol did not in two of two. A session that has not registered is missing from `ListAgents`, and "List the other sessions" in that Codex window registers it.
 - **The name of a window.** Ask the Codex session "What is your name for Claude Code?". To change the name, tell Codex what the session works on now, e.g., "This session now writes the release notes, tell Claude Code its new name." Claude Code uses the new name from its next `ListAgents` or `SendMessage`, and the old name stops working.
 - **No questions in between.** `cxc setup --agents-md` gives Codex your permission to answer other sessions, so that an answer does not stay in the Codex window. `cxc setup --trust-sessions` also lets Codex do the work that Claude asks for without asking you first.
 - **Claude Code sessions that bypass permission prompts.** By the rule in the Claude Code documentation, such a session holds every message from Codex for your approval, as [the section below](#when-claude-code-holds-or-refuses-a-message) explains. cxc was not checked against such a session. To accept the messages, set "Messages from your other sessions" in `/config` of Claude Code, which stores `crossSessionInbound`.
@@ -267,6 +272,7 @@ Run `cxc doctor` first.
 | "Claude Code holds the message until the user of that session approves it" | Approve it in that Claude Code session, or change `crossSessionInbound` for it. |
 | "cxc could not start a turn for the text below, because ..." | Codex could not run `codex queue`. Codex gives an MCP server a small environment, so check that `codex` is on that PATH, or set the full path with `codex mcp add cxc --env CXC_CODEX_BIN=/path/to/codex -- /path/to/cxc mcp`. A later `cxc setup` drops the value, so repeat this command in its place. |
 | "Transport closed" in Codex | The cxc process that served the session is gone. Start a new Codex session. |
+| A Codex session shows the old behavior after an update of cxc | A cxc process that is running keeps the old program, and Codex serves the sessions of one folder with one process. Close the Codex sessions of that folder, wait a minute, and start a new one. |
 | Claude Code or Codex use another config folder | Pass it to cxc in the same way, with `--env CLAUDE_CONFIG_DIR=...` or `--env CODEX_HOME=...`. `cxc setup` and `cxc doctor` read the same two variables from your shell. |
 | "MCP client for `cxc` failed to start" in a new Codex session | The program that the entry names is gone. Install cxc again, or run `codex mcp remove cxc`. |
 | Codex asks you before it does what Claude asked for | Answer in the Codex window. To waive the asking for all new Codex sessions, run `cxc setup --trust-sessions`, and add `--agents-md` when Codex still asks. |
@@ -281,6 +287,20 @@ cargo +1.80 check --all-targets
 ```
 
 The last command checks the oldest Rust version that cxc supports, and it needs that toolchain (`rustup toolchain install 1.80`). The tests start the real `cxc` program against a stand-in Claude Code session and a stand-in `codex` program in a temporary folder under `/tmp`. They do not touch `~/.claude` or the Codex setup of the machine.
+
+### Checks with live sessions
+
+The tests cannot show what a model does with the texts of cxc. After a change to the instructions, to a tool description, to the first or last line of a message, or to the block of `cxc setup --agents-md`, check the change with Codex sessions.
+
+- **Models.** Check with GPT-6.3-Astra and with GPT-6.1-Sol, because Codex gives the two models different rules about messages to others. `codex -m gpt-6.3-astra` selects the model for one session.
+- **A build from the checkout.** `codex -c 'mcp_servers.cxc.command="/path/to/cxc/target/release/cxc"'` runs that build for one session and leaves the config file as it is. With any `-c` option, Codex 0.177.4 runs without its shared background server, and the session has a cxc process of its own.
+- **A new session for each trial.** Start each trial as a new Codex session in a new folder, because what you typed earlier in a session changes what Codex does with a later message.
+- **Eight sessions or more.** The same texts gave 8 of 8 sent answers in one group of sessions and 7 of 8 in the next.
+- **The result.** Take it from the log of the Codex thread, `~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl`. A sent answer is a line of the type `event_msg` whose item has the type `McpToolCall` and the tool `session_send`. The lines of the type `turn_context` name the model and the effort. The Codex window is no proof, because it can show an answer that Codex also sent.
+- **In a script.** With `tmux send-keys`, send the text and the Enter key in two calls, and wait in between until the text shows in the window. `pgrep -x cxc` counts the cxc processes, and `pgrep -f 'cxc mcp'` also counts the shell that runs it.
+- **Leftovers.** After the last `/quit`, wait about a minute, and then look for a cxc process, a socket whose name starts with `cxc-`, and a file in `~/.claude/sessions` with `"entrypoint":"cxc"`.
+
+### Source files
 
 The code is in eight files.
 
